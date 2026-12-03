@@ -65,12 +65,17 @@ async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
   }
 
   if (!res.ok) {
-    let message = `Request failed (${res.status})`;
+    let message =
+      res.status >= 500
+        ? `Server error (${res.status}): The server could not complete this request. Please try again or check Vercel logs.`
+        : `Request failed (${res.status})`;
     try {
-      const body = (await res.json()) as { error?: string };
-      if (body.error) message = body.error;
+      const body = (await res.json()) as { error?: string; requestId?: string };
+      if (body.error) {
+        message = body.requestId ? `${body.error} (Ref: ${body.requestId})` : body.error;
+      }
     } catch {
-      // ignore parse errors
+      // non-JSON response (e.g., Vercel 500 crash page)
     }
     throw new Error(message);
   }

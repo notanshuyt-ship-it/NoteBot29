@@ -295,8 +295,25 @@ export default function App() {
 
   const docInputRef = useRef<HTMLInputElement | null>(null);
   const imgInputRef = useRef<HTMLInputElement | null>(null);
+  const allFilesInputRef = useRef<HTMLInputElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const plusWrapRef = useRef<HTMLDivElement | null>(null);
+
+  const [libraryDragActive, setLibraryDragActive] = useState(false);
+  const [plusDragActive, setPlusDragActive] = useState(false);
+
+  // Prevent browser from opening dropped files outside drop zones
+  useEffect(() => {
+    const prevent = (e: DragEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('dragover', prevent);
+    window.addEventListener('drop', prevent);
+    return () => {
+      window.removeEventListener('dragover', prevent);
+      window.removeEventListener('drop', prevent);
+    };
+  }, []);
 
   // Apply theme preference
   useEffect(() => {
@@ -1026,6 +1043,52 @@ export default function App() {
                   <span>Viewing folder: <strong>{currentFolderObj.name}</strong></span>
                 </div>
               )}
+
+              {/* Library Drag-and-Drop Zone */}
+              <div
+                className={`nb-drop-zone ${libraryDragActive ? 'is-drag-active' : ''}`}
+                role="button"
+                tabIndex={0}
+                aria-label="Drop files here to upload, or press Enter to browse"
+                onClick={() => allFilesInputRef.current?.click()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    allFilesInputRef.current?.click();
+                  }
+                }}
+                onDragEnter={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setLibraryDragActive(true);
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setLibraryDragActive(true);
+                }}
+                onDragLeave={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setLibraryDragActive(false);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setLibraryDragActive(false);
+                  if (e.dataTransfer?.files?.length) {
+                    handleFilesSelected(e.dataTransfer.files);
+                  }
+                }}
+              >
+                <Upload size={16} aria-hidden="true" />
+                <div>
+                  <strong>Drop files here</strong> or browse
+                </div>
+                <span className="nb-muted-sm">
+                  PDF, DOCX, TXT, MD, PNG, JPG · Max {health?.maxFileSizeMb || 20} MB
+                </span>
+              </div>
 
               {/* Upload Queue with Real Progress */}
               {uploadQueue.length > 0 && (
@@ -1820,8 +1883,41 @@ export default function App() {
                 e.target.value = '';
               }}
             />
+            <input
+              ref={allFilesInputRef}
+              type="file"
+              accept=".pdf,.docx,.txt,.md,.csv,.png,.jpg,.jpeg,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,image/png,image/jpeg"
+              multiple
+              hidden
+              onChange={(e) => {
+                handleFilesSelected(e.target.files);
+                e.target.value = '';
+              }}
+            />
 
-            <div className="nb-plus-anchor" ref={plusWrapRef}>
+            <div
+              className="nb-plus-anchor"
+              ref={plusWrapRef}
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setPlusDragActive(true);
+                if (!plusMenuOpen) setPlusMenuOpen(true);
+              }}
+              onDragLeave={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setPlusDragActive(false);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setPlusDragActive(false);
+                if (e.dataTransfer?.files?.length) {
+                  handleFilesSelected(e.dataTransfer.files);
+                }
+              }}
+            >
               {plusMenuOpen && (
                 <div className="nb-glass-menu" role="menu" aria-label="Add source">
                   <button
@@ -1867,6 +1963,22 @@ export default function App() {
                     <SearchCheck size={17} />
                     <span>Check and improve</span>
                   </button>
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    className={`nb-glass-drop ${plusDragActive ? 'is-drag-active' : ''}`}
+                    onClick={() => allFilesInputRef.current?.click()}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        allFilesInputRef.current?.click();
+                      }
+                    }}
+                    aria-label="Drop files here or click to upload"
+                  >
+                    <Upload size={14} aria-hidden="true" />
+                    <span>Drop files here (or browse)</span>
+                  </div>
                 </div>
               )}
 

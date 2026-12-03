@@ -80,7 +80,16 @@ const upload = multer({
 
 interface AuthedRequest extends Request {
   auth?: RequestAuth;
+  requestId?: string;
 }
+
+// Attach a short request ID for log correlation (no secrets/body logged)
+app.use((req: AuthedRequest, res, next) => {
+  const requestId = crypto.randomUUID().slice(0, 8);
+  req.requestId = requestId;
+  res.setHeader('x-notbot-request-id', requestId);
+  next();
+});
 
 async function withAuth(
   req: AuthedRequest,
@@ -831,8 +840,29 @@ app.delete('/api/data', withAuth, async (req: AuthedRequest, res) => {
   });
 });
 
+function redactSecrets(text: string): string {
+  return text
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_KEY]')
+    .replace(/sk-[0-9A-Za-z_-]{20,}/g, '[REDACTED_KEY]')
+    .replace(/Bearer\s+[0-9A-Za-z._-]+/gi, 'Bearer [REDACTED]');
+}
+
 // Error handler
-app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-  const message = err instanceof Error ? err.message : 'Unexpected server error.';
-  res.status(500).json({ error: message });
+app.use((err: unknown, req: AuthedRequest, res: Response, _next: NextFunction) => {
+  const requestId = req.requestId || crypto.randomUUID().slice(0, 8);
+  const rawMessage = err instanceof Error ? err.message : 'Unexpected server error.';
+  const safeMessage = redactSecrets(rawMessage);
+  console.error(`[Notbot ${requestId}] ${req.method} ${req.path} -> 500: ${safeMessage}`);
+
+  let userMessage = safeMessage;
+  if (/relation .* does not exist|schema/i.test(safeMessage)) {
+    userMessage =
+      'Database tables are missing in Supabase. Run supabase/migrations/001_notbot_schema.sql in the Supabase SQL Editor.';
+  } else if (/jwt|token|not authorized|permission denied/i.test(safeMessage)) {
+    userMessage = 'Your session expired or lacks permission. Please sign in again.';
+  } else if (/timeout|ETIMEDOUT|ECONNRESET/i.test(safeMessage)) {
+    userMessage = 'The service timed out. Please try again in a moment.';
+  }
+
+  res.status(500).json({ error: userMessage, requestId });
 });

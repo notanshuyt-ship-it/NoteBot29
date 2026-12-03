@@ -1,5 +1,4 @@
 import mammoth from 'mammoth';
-import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { GoogleGenAI } from '@google/genai';
 import { config, isVisionConfigured } from './config.js';
 import type { SourceDocument, SourceKind, SourcePage, TextSpan } from './types.js';
@@ -235,7 +234,8 @@ Return strict JSON only:
 }
 
 async function extractPdf(buffer: Buffer): Promise<ExtractionResult> {
-  let doc: pdfjsLib.PDFDocumentProxy;
+  const pdfjsLib = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  let doc: Awaited<ReturnType<typeof pdfjsLib.getDocument>['promise']>;
   try {
     const loadingTask = pdfjsLib.getDocument({
       data: new Uint8Array(buffer),

@@ -86,6 +86,14 @@ export async function getWorkspace(auth: RequestAuth): Promise<UserWorkspace> {
       .maybeSingle(),
   ]);
 
+  const firstErr =
+    colRes.error || docRes.error || chatRes.error || msgRes.error || usageRes.error;
+  if (firstErr) {
+    throw new Error(
+      `Database error (${firstErr.message}). Make sure the Supabase SQL migration (001_notbot_schema.sql) has been applied.`,
+    );
+  }
+
   const docIds = (docRes.data || []).map((d) => d.id as string);
   let pagesByDoc = new Map<string, SourcePage[]>();
   if (docIds.length > 0) {

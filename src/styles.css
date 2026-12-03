@@ -1828,3 +1828,60 @@ select {
   display: flex;
   justify-content: flex-end;
 }
+
+/* Drag-and-Drop Zones */
+.nb-drop-zone {
+  border: 1.5px dashed var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  padding: 12px 10px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: border-color 150ms ease, background-color 150ms ease, transform 150ms ease;
+}
+
+.nb-drop-zone:hover,
+.nb-drop-zone.is-drag-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.nb-drop-zone.is-drag-active {
+  transform: scale(1.01);
+}
+
+.nb-glass-drop {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 9px 14px;
+  border-radius: 999px;
+  border: 1.5px dashed rgba(0, 113, 227, 0.45);
+  background: rgba(238, 246, 255, 0.78);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--accent-hover);
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+
+.nb-glass-drop.is-drag-active,
+.nb-glass-drop:hover {
+  background: rgba(219, 234, 254, 0.94);
+  border-color: var(--accent);
+}
+
+:root[data-theme='dark'] .nb-glass-drop {
+  background: rgba(10, 132, 255, 0.18);
+  color: #93c5fd;
+}
