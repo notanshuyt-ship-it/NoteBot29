@@ -59,7 +59,7 @@ import {
   CheckImproveModal,
   type CheckImproveInitialTarget,
 } from './components/CheckImproveModal';
-import { NotbotLogo } from './components/NotbotLogo';
+import { NotebotLogo } from './components/NotebotLogo';
 import {
   SourcePreviewModal,
   SourcePreviewPanel,
@@ -148,9 +148,9 @@ function SourceIcon({ kind }: { kind: SourceSummary['kind'] }) {
 
 function exportStudyCopy(question: string, msg: ChatMessage) {
   const lines: string[] = [
-    '# Notbot Study Copy',
+    '# Notebot Study Copy',
     '',
-    `> **Note:** Notbot’s explanation and study tips below are AI-generated study aids kept separate from your original source documents.`,
+    `> **Note:** Notebot’s explanation and study tips below are AI-generated study aids kept separate from your original source documents.`,
     '',
     `## Question`,
     question,
@@ -162,7 +162,7 @@ function exportStudyCopy(question: string, msg: ChatMessage) {
 
   if (msg.studyNote) {
     lines.push(
-      `## Study View (Notbot Addition)`,
+      `## Study View (Notebot Addition)`,
       `- **Key Idea:** ${msg.studyNote.keyIdea}`,
       `- **Memory Tip:** ${msg.studyNote.memoryTip}`,
       '',
@@ -386,7 +386,7 @@ export default function App() {
       .catch((err: unknown) => {
         setUploadBanner({
           type: 'error',
-          text: err instanceof Error ? err.message : 'Could not connect to Notbot server.',
+          text: err instanceof Error ? err.message : 'Could not connect to Notebot server.',
         });
       })
       .finally(() => setInitialLoading(false));
@@ -846,9 +846,9 @@ export default function App() {
       >
         <div className="nb-sidebar-top">
           <div className="nb-brand">
-            <NotbotLogo size={34} />
+            <NotebotLogo size={34} />
             <div>
-              <h1 className="nb-title">Notbot</h1>
+              <h1 className="nb-title">Notebot</h1>
               <span className="nb-mode-pill">
                 {mode === 'supabase' && user ? 'Cloud Sync' : 'Local Mode'}
               </span>
@@ -1151,7 +1151,7 @@ export default function App() {
               <div className="nb-lib-list">
                 {filteredLibrarySources.length === 0 ? (
                   <div className="nb-lib-empty">
-                    <NotbotLogo size={36} />
+                    <NotebotLogo size={36} />
                     <p>No documents here yet.</p>
                     <p className="nb-muted-sm">
                       PDF, DOCX, TXT, MD, PNG, JPG · Max {health?.maxFileSizeMb || 20} MB
@@ -1563,19 +1563,19 @@ export default function App() {
         <main className="nb-chat-area" aria-live="polite">
           {initialLoading ? (
             <div className="nb-empty-state">
-              <NotbotLogo size={48} />
-              <p>Opening Notbot…</p>
+              <NotebotLogo size={48} />
+              <p>Opening Notebot…</p>
             </div>
           ) : !activeChat || activeChat.messages.length === 0 ? (
             <div className="nb-empty-state">
               <div className="nb-empty-card">
                 <div style={{ marginBottom: 12, display: 'inline-block' }}>
-                  <NotbotLogo size={52} />
+                  <NotebotLogo size={52} />
                 </div>
                 <h2>{copy.welcomeTitle}</h2>
                 <p>
                   Upload PDFs, Word docs, images of handwritten notes, or paste text (up to{' '}
-                  {health?.maxFileSizeMb || 20} MB). Notbot answers only from your selected sources
+                  {health?.maxFileSizeMb || 20} MB). Notebot answers only from your selected sources
                   and shows the exact highlighted page.
                 </p>
                 <div className="nb-empty-actions">
@@ -1638,7 +1638,7 @@ export default function App() {
                       >
                         <div className="nb-answer-col">
                           <div className="nb-answer-head">
-                            <span className="nb-msg-role">Notbot</span>
+                            <span className="nb-msg-role">Notebot</span>
                             {msg.isDemo && (
                               <span className="nb-demo-badge">
                                 Demo Answer (not from live AI)
@@ -1741,7 +1741,7 @@ export default function App() {
                               {studyOpenMap[msg.id] && msg.studyNote && (
                                 <div className="nb-study-card">
                                   <div className="nb-study-label">
-                                    Notbot Study Aid (new AI note — separate from original source)
+                                    Notebot Study Aid (new AI note — separate from original source)
                                   </div>
                                   <p>
                                     <strong>Key Idea:</strong> {msg.studyNote.keyIdea}
@@ -2149,7 +2149,7 @@ export default function App() {
           className="nb-modal-backdrop"
           role="dialog"
           aria-modal="true"
-          aria-label="Sign in to Notbot"
+          aria-label="Sign in to Notebot"
           onClick={() => setAuthModalOpen(false)}
         >
           <form
@@ -2158,7 +2158,7 @@ export default function App() {
             onSubmit={handleAuthSubmit}
           >
             <div className="nb-modal-header">
-              <h3>{authMode === 'signin' ? 'Sign in to Notbot' : 'Create your account'}</h3>
+              <h3>{authMode === 'signin' ? 'Sign in to Notebot' : 'Create your account'}</h3>
               <button
                 type="button"
                 className="nb-icon-btn"

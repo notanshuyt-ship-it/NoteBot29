@@ -846,7 +846,7 @@ app.use((err: unknown, req: AuthedRequest, res: Response, _next: NextFunction) =
   const requestId = req.requestId || crypto.randomUUID().slice(0, 8);
   const rawMessage = err instanceof Error ? err.message : 'Unexpected server error.';
   const safeMessage = redactSecrets(rawMessage);
-  console.error(`[Notbot ${requestId}] ${req.method} ${req.path} -> 500: ${safeMessage}`);
+  console.error(`[Notebot ${requestId}] ${req.method} ${req.path} -> 500: ${safeMessage}`);
 
   let userMessage = safeMessage;
   if (/relation .* does not exist|schema/i.test(safeMessage)) {

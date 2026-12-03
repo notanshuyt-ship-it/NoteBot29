@@ -18,5 +18,5 @@ app.get('/{*splat}', async (_req, res, next) => {
 });
 
 app.listen(config.port, () => {
-  console.log(`Notbot server listening on http://localhost:${config.port}`);
+  console.log(`Notebot server listening on http://localhost:${config.port}`);
 });

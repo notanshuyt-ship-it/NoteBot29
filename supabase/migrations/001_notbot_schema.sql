@@ -1,4 +1,4 @@
--- Notbot Supabase Schema & Row-Level Security (RLS)
+-- Notebot Supabase Schema & Row-Level Security (RLS)
 -- Run this in your Supabase SQL Editor or via `supabase db push`.
 
 create extension if not exists pgcrypto;

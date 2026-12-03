@@ -25,7 +25,7 @@ interface RawLlmResponse {
 
 const NOT_FOUND_MESSAGE = 'I couldn’t find that in your documents.';
 
-const SYSTEM_PROMPT = `You are Notbot, a helpful, plain-English assistant that answers questions ONLY from the user's selected source passages.
+const SYSTEM_PROMPT = `You are Notebot, a helpful, plain-English assistant that answers questions ONLY from the user's selected source passages.
 
 STRICT RULES:
 1. Use ONLY the facts explicitly stated in the <SOURCES> provided below. Never use outside knowledge, web search, or guesswork.
@@ -115,7 +115,7 @@ function formatHistoryBlock(history: ChatMessage[]): string {
   return (
     'Recent conversation (for context only; still answer ONLY from <SOURCES>):\n' +
     recent
-      .map((m) => `${m.role === 'user' ? 'User' : 'Notbot'}: ${m.content}`)
+      .map((m) => `${m.role === 'user' ? 'User' : 'Notebot'}: ${m.content}`)
       .join('\n') +
     '\n\n'
   );

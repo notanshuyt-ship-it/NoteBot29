@@ -287,7 +287,7 @@ function AnnotationOverlayLayer({
           >
             <div className="nb-ann-head">
               <span className="nb-ann-tag">
-                {ann.type === 'ai' ? `Notbot · ${ann.label}` : `Your note · ${ann.label}`}
+                {ann.type === 'ai' ? `Notebot · ${ann.label}` : `Your note · ${ann.label}`}
               </span>
               <div className="nb-ann-tools">
                 {ann.citationIndex !== undefined && (
@@ -669,7 +669,7 @@ function exportAnnotatedStudyCopy(
     ...(annotations.length > 0
       ? annotations.map(
           (a) =>
-            `- **${a.type === 'ai' ? 'Notbot' : 'Your Note'} (${a.label}):** ${a.text}`,
+            `- **${a.type === 'ai' ? 'Notebot' : 'Your Note'} (${a.label}):** ${a.text}`,
         )
       : ['- (No annotations)']),
   ];
