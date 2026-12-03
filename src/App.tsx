@@ -10,7 +10,6 @@ import {
   Image as ImageIcon,
   Languages,
   Loader2,
-  LogIn,
   LogOut,
   Menu,
   MessageSquarePlus,
@@ -420,9 +419,8 @@ export default function App() {
   }
 
   async function processQueueItem(item: UploadQueueItem) {
-    const uploadMode: 'supabase' | 'local' = health?.supabaseConfigured
-      ? 'supabase'
-      : 'local';
+    const uploadMode: 'supabase' | 'local' =
+      mode === 'supabase' && user ? 'supabase' : 'local';
 
     updateQueueItem(item.id, { status: 'uploading', progress: 0, error: undefined });
 
@@ -460,15 +458,6 @@ export default function App() {
     if (!files || files.length === 0 || !activeChat) return;
     setPlusMenuOpen(false);
     setUploadBanner(null);
-
-    if (health?.supabaseConfigured && !user) {
-      setAuthModalOpen(true);
-      setUploadBanner({
-        type: 'error',
-        text: 'Please sign in first to save uploads to your private cloud library.',
-      });
-      return;
-    }
 
     const targetCol =
       activeCollectionFilter !== 'all' && activeCollectionFilter !== 'unfiled'
@@ -1304,7 +1293,7 @@ export default function App() {
               {/* 1. Profile */}
               <div className="nb-settings-card">
                 <h3>
-                  <User size={15} /> Profile
+                  <User size={15} /> Session
                 </h3>
                 {user ? (
                   <>
@@ -1320,24 +1309,10 @@ export default function App() {
                       <span>Sign out</span>
                     </button>
                   </>
-                ) : health?.supabaseConfigured ? (
-                  <>
-                    <p className="nb-muted-sm">
-                      Sign in to sync your private library across devices.
-                    </p>
-                    <button
-                      type="button"
-                      className="nb-btn nb-btn-primary nb-full-btn"
-                      onClick={() => setAuthModalOpen(true)}
-                    >
-                      <LogIn size={14} />
-                      <span>Sign in / Create account</span>
-                    </button>
-                  </>
                 ) : (
                   <p className="nb-muted-sm">
-                    Cloud sign-in (Supabase) is not configured on this server. Using local browser
-                    session.
+                    Instant access enabled — no sign-up or sign-in required. All features and
+                    uploads are ready to use.
                   </p>
                 )}
               </div>
@@ -1540,16 +1515,6 @@ export default function App() {
           </div>
 
           <div className="nb-header-actions">
-            {health?.supabaseConfigured && !user && (
-              <button
-                type="button"
-                className="nb-btn nb-btn-soft"
-                onClick={() => setAuthModalOpen(true)}
-              >
-                <LogIn size={15} />
-                <span>Sign in</span>
-              </button>
-            )}
             <button
               type="button"
               className="nb-btn nb-btn-soft"

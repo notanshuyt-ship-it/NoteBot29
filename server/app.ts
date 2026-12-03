@@ -384,19 +384,13 @@ app.post('/api/sources/ingest', withAuth, async (req: AuthedRequest, res) => {
   }
 });
 
-// Upload file source (Local mode or fallback)
+// Upload file source (works immediately without sign-in)
 app.post(
   '/api/sources/upload',
   withAuth,
   upload.single('file'),
   async (req: AuthedRequest, res) => {
     const auth = req.auth!;
-    if (isSupabaseConfigured() && config.isVercel && auth.mode !== 'supabase') {
-      res.status(401).json({
-        error: 'Please sign in to upload documents to your private cloud library.',
-      });
-      return;
-    }
     const file = req.file;
     if (!file) {
       res.status(400).json({ error: 'Please choose a file to upload.' });

@@ -223,12 +223,14 @@ function xhrUpload(
   });
 }
 
+const DIRECT_CLOUD_THRESHOLD_BYTES = 4 * 1024 * 1024; // 4 MB
+
 export async function uploadFileWithProgress(
   params: UploadProgressCallbacks,
 ): Promise<{ source: SourceSummary; chat?: ChatSession }> {
   const { mode, file, chatId, collectionId, onProgress, onStage, registerAbort } = params;
 
-  if (mode === 'supabase') {
+  if (mode === 'supabase' && file.size > DIRECT_CLOUD_THRESHOLD_BYTES) {
     onStage('uploading');
     const target = await apiFetch<{
       documentId: string;
