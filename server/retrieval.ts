@@ -1,4 +1,5 @@
 import type {
+  ChatMessage,
   Citation,
   NormalizedRect,
   SourceDocument,
@@ -27,6 +28,83 @@ const STOP_WORDS = new Set([
   'when', 'where', 'which', 'who', 'whom', 'why', 'will', 'with', 'would',
   'you', 'your', 'yours',
 ]);
+
+const META_FOLLOWUP_WORDS = new Set([
+  'define', 'definition', 'mean', 'meaning', 'explain', 'simply', 'simple',
+  'shorter', 'short', 'summarize', 'summary', 'main', 'points', 'point',
+  'next', 'one', 'again', 'example', 'examples', 'tell', 'more', 'elaborate',
+]);
+
+const SHORT_FOLLOWUP_PATTERN =
+  /^(define|definition|what does (it|that|this) mean|meaning|explain(\s+(it|that|this))?(\s+simply|\s+again)?|can you explain(\s+(that|it|this))?(\s+again)?|make (it|that) shorter|shorter|summarize|give me the main points|main points|what about the next one|next one|give (me )?an example|example)\b/i;
+
+function expandTokenVariants(token: string): string[] {
+  const variants = new Set<string>([token]);
+  if (token.endsWith('ies') && token.length > 4) {
+    variants.add(`${token.slice(0, -3)}y`);
+  } else if (token.endsWith('es') && token.length > 4) {
+    variants.add(token.slice(0, -2));
+  } else if (token.endsWith('s') && token.length > 3) {
+    variants.add(token.slice(0, -1));
+  }
+  if (token.endsWith('ing') && token.length > 5) {
+    variants.add(token.slice(0, -3));
+  }
+  if (token.endsWith('ed') && token.length > 4) {
+    variants.add(token.slice(0, -2));
+  }
+  if (token.endsWith('tion') && token.length > 6) {
+    variants.add(token.slice(0, -4));
+  }
+  return Array.from(variants);
+}
+
+export function resolveFollowUpQuery(
+  question: string,
+  history: ChatMessage[],
+): {
+  retrievalQuery: string;
+  isShortFollowUp: boolean;
+  topicKeywords: string[];
+} {
+  const trimmed = question.trim();
+  const baseTokens = tokenize(trimmed).filter((t) => !META_FOLLOWUP_WORDS.has(t));
+  const isShortFollowUp =
+    SHORT_FOLLOWUP_PATTERN.test(trimmed) ||
+    (trimmed.split(/\s+/).length <= 5 && baseTokens.length === 0);
+
+  if (!isShortFollowUp || history.length === 0) {
+    return {
+      retrievalQuery: trimmed,
+      isShortFollowUp,
+      topicKeywords: baseTokens,
+    };
+  }
+
+  const recent = history.slice(-4);
+  const topicSet = new Set<string>(baseTokens);
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const msgTokens = tokenize(recent[i].content).filter(
+      (t) => !META_FOLLOWUP_WORDS.has(t) && t.length >= 3,
+    );
+    for (const t of msgTokens) {
+      topicSet.add(t);
+      if (topicSet.size >= 10) break;
+    }
+    if (topicSet.size >= 10) break;
+  }
+
+  const topicKeywords = Array.from(topicSet);
+  const retrievalQuery = topicKeywords.length > 0
+    ? `${trimmed} ${topicKeywords.join(' ')}`
+    : trimmed;
+
+  return {
+    retrievalQuery,
+    isShortFollowUp: true,
+    topicKeywords,
+  };
+}
 
 function tokenize(text: string): string[] {
   return text
@@ -84,10 +162,11 @@ export function retrieveRelevantPassages(
         const chunkTokens = new Set(tokenize(chunk));
         let matchedTerms = 0;
         for (const qt of queryTokens) {
-          if (chunkTokens.has(qt)) {
+          const variants = expandTokenVariants(qt);
+          if (variants.some((v) => chunkTokens.has(v))) {
             matchedTerms++;
             score += 2.5;
-          } else if (lower.includes(qt)) {
+          } else if (variants.some((v) => lower.includes(v))) {
             matchedTerms++;
             score += 1.2;
           }

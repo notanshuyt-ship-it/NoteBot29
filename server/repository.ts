@@ -193,6 +193,9 @@ export async function createCollection(
 
   if (auth.mode === 'local') {
     const ws = await loadWorkspace(auth.sessionKey);
+    if (ws.collections.some((c) => c.name.toLowerCase() === cleanName.toLowerCase())) {
+      throw new Error(`A folder named "${cleanName}" already exists.`);
+    }
     const col: Collection = {
       id: crypto.randomUUID(),
       name: cleanName,
@@ -204,6 +207,18 @@ export async function createCollection(
   }
 
   const sb = getSupabaseUserClient(auth.accessToken!);
+  const { data: existing } = await sb
+    .from('collections')
+    .select('id, name')
+    .eq('user_id', auth.user!.id);
+  if (
+    (existing || []).some(
+      (c) => String(c.name).trim().toLowerCase() === cleanName.toLowerCase(),
+    )
+  ) {
+    throw new Error(`A folder named "${cleanName}" already exists.`);
+  }
+
   const { data, error } = await sb
     .from('collections')
     .insert({ user_id: auth.user!.id, name: cleanName })
@@ -217,22 +232,151 @@ export async function createCollection(
   };
 }
 
-export async function deleteCollection(
+export async function renameCollection(
   auth: RequestAuth,
   collectionId: string,
-): Promise<void> {
+  name: string,
+): Promise<Collection> {
+  const cleanName = name.trim().slice(0, 80);
+  if (!cleanName) throw new Error('Folder name cannot be empty.');
+
   if (auth.mode === 'local') {
     const ws = await loadWorkspace(auth.sessionKey);
-    ws.collections = ws.collections.filter((c) => c.id !== collectionId);
-    for (const s of ws.sources) {
-      if (s.collectionId === collectionId) s.collectionId = null;
+    const col = ws.collections.find((c) => c.id === collectionId);
+    if (!col) throw new Error('Folder not found.');
+    if (
+      ws.collections.some(
+        (c) => c.id !== collectionId && c.name.toLowerCase() === cleanName.toLowerCase(),
+      )
+    ) {
+      throw new Error(`A folder named "${cleanName}" already exists.`);
     }
+    col.name = cleanName;
     await saveWorkspace(ws);
-    return;
+    return col;
   }
 
   const sb = getSupabaseUserClient(auth.accessToken!);
+  const { data: existing } = await sb
+    .from('collections')
+    .select('id, name')
+    .eq('user_id', auth.user!.id);
+  if (
+    (existing || []).some(
+      (c) =>
+        c.id !== collectionId &&
+        String(c.name).trim().toLowerCase() === cleanName.toLowerCase(),
+    )
+  ) {
+    throw new Error(`A folder named "${cleanName}" already exists.`);
+  }
+
+  const { data, error } = await sb
+    .from('collections')
+    .update({ name: cleanName })
+    .eq('id', collectionId)
+    .select('*')
+    .single();
+  if (error || !data) throw new Error(error?.message || 'Could not rename folder.');
+  return {
+    id: data.id as string,
+    name: data.name as string,
+    createdAt: data.created_at as string,
+  };
+}
+
+export async function deleteCollection(
+  auth: RequestAuth,
+  collectionId: string,
+  mode: 'unfile' | 'delete_docs' = 'unfile',
+): Promise<string[]> {
+  const deletedDocIds: string[] = [];
+
+  if (auth.mode === 'local') {
+    const ws = await loadWorkspace(auth.sessionKey);
+    ws.collections = ws.collections.filter((c) => c.id !== collectionId);
+    if (mode === 'delete_docs') {
+      const toDelete = ws.sources.filter((s) => s.collectionId === collectionId);
+      for (const s of toDelete) {
+        deletedDocIds.push(s.id);
+        await deleteSourceFiles(auth.sessionKey, s.id);
+      }
+      ws.sources = ws.sources.filter((s) => s.collectionId !== collectionId);
+      const deletedSet = new Set(deletedDocIds);
+      for (const chat of ws.chats) {
+        chat.selectedSourceIds = chat.selectedSourceIds.filter((id) => !deletedSet.has(id));
+      }
+    } else {
+      for (const s of ws.sources) {
+        if (s.collectionId === collectionId) s.collectionId = null;
+      }
+    }
+    await saveWorkspace(ws);
+    return deletedDocIds;
+  }
+
+  const sb = getSupabaseUserClient(auth.accessToken!);
+  if (mode === 'delete_docs') {
+    const { data: docsInCol } = await sb
+      .from('documents')
+      .select('id')
+      .eq('collection_id', collectionId);
+    for (const d of docsInCol || []) {
+      const docId = d.id as string;
+      await deleteDocument(auth, docId);
+      deletedDocIds.push(docId);
+    }
+  }
   await sb.from('collections').delete().eq('id', collectionId);
+  return deletedDocIds;
+}
+
+export async function createSignedUploadTarget(
+  auth: RequestAuth,
+  safeName: string,
+): Promise<{
+  documentId: string;
+  storagePath: string;
+  signedUrl: string;
+  token: string;
+}> {
+  if (auth.mode !== 'supabase' || !auth.user) {
+    throw new Error('Sign in required for cloud upload.');
+  }
+  const admin = getSupabaseAdminClient();
+  const documentId = crypto.randomUUID();
+  const storagePath = `${auth.user.id}/${documentId}/${safeName}`;
+  const { data, error } = await admin.storage
+    .from(STORAGE_BUCKET)
+    .createSignedUploadUrl(storagePath);
+
+  if (error || !data) {
+    throw new Error(
+      error?.message ||
+        'Could not create cloud upload URL. Check that the private "notbot-files" bucket exists in Supabase.',
+    );
+  }
+
+  return {
+    documentId,
+    storagePath,
+    signedUrl: data.signedUrl,
+    token: data.token,
+  };
+}
+
+export async function downloadFromPrivateStorage(storagePath: string): Promise<Buffer> {
+  const admin = getSupabaseAdminClient();
+  const { data, error } = await admin.storage.from(STORAGE_BUCKET).download(storagePath);
+  if (error || !data) {
+    throw new Error(error?.message || 'Could not read uploaded file from private storage.');
+  }
+  return Buffer.from(await data.arrayBuffer());
+}
+
+export async function removeFromPrivateStorage(storagePath: string): Promise<void> {
+  const admin = getSupabaseAdminClient();
+  await admin.storage.from(STORAGE_BUCKET).remove([storagePath]);
 }
 
 export async function saveNewDocument(
@@ -260,8 +404,8 @@ export async function saveNewDocument(
   const admin = getSupabaseAdminClient();
   const userId = auth.user!.id;
 
-  let storagePath: string | null = null;
-  if (fileBuffer && doc.originalFileName) {
+  let storagePath: string | null = doc.storagePath || null;
+  if (fileBuffer && doc.originalFileName && !storagePath) {
     storagePath = `${userId}/${doc.id}/${doc.originalFileName}`;
     const { error: upErr } = await admin.storage
       .from(STORAGE_BUCKET)

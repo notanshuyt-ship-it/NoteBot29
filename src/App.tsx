@@ -16,6 +16,8 @@ import {
   MessageSquarePlus,
   Mic,
   MicOff,
+  Monitor,
+  Moon,
   Pencil,
   Plus,
   Printer,
@@ -26,6 +28,7 @@ import {
   ShieldCheck,
   Sparkles,
   StickyNote,
+  Sun,
   Trash2,
   Upload,
   User,
@@ -43,14 +46,16 @@ import {
   fetchWorkspace,
   generateStudyNote,
   loadDemoLibrary,
+  renameCollection,
   selectChat,
   signIn,
   signOut,
   signUp,
   updateChatSources,
   updateSource,
-  uploadFileSource,
+  uploadFileWithProgress,
 } from './api';
+import { NotbotLogo } from './components/NotbotLogo';
 import {
   SourcePreviewModal,
   SourcePreviewPanel,
@@ -68,10 +73,31 @@ import type {
   UsageInfo,
 } from './types';
 
-interface PendingUpload {
+type UploadStep =
+  | 'waiting'
+  | 'uploading'
+  | 'processing'
+  | 'indexing'
+  | 'ready'
+  | 'failed'
+  | 'cancelled';
+
+interface UploadQueueItem {
   id: string;
+  file: File;
   name: string;
+  typeLabel: string;
+  sizeBytes: number;
+  status: UploadStep;
+  progress: number;
+  error?: string;
+  collectionId: string | null;
+  chatId: string;
+  abortFn?: () => void;
 }
+
+type ThemePref = 'system' | 'light' | 'dark';
+type UiLang = 'en' | 'hi';
 
 interface SpeechRecognitionEventLike {
   resultIndex: number;
@@ -98,6 +124,17 @@ function getSpeechRecognitionCtor(): (new () => SpeechRecognitionLike) | null {
     webkitSpeechRecognition?: new () => SpeechRecognitionLike;
   };
   return w.SpeechRecognition || w.webkitSpeechRecognition || null;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function getFileTypeLabel(fileName: string): string {
+  const ext = fileName.split('.').pop()?.toUpperCase();
+  return ext && ext.length <= 5 ? ext : 'FILE';
 }
 
 function SourceIcon({ kind }: { kind: SourceSummary['kind'] }) {
@@ -145,6 +182,19 @@ function exportStudyCopy(question: string, msg: ChatMessage) {
   URL.revokeObjectURL(url);
 }
 
+const UI_COPY: Record<UiLang, { welcomeTitle: string; askPlaceholder: string; newChat: string }> = {
+  en: {
+    welcomeTitle: 'Study with your own sources',
+    askPlaceholder: 'Ask a question about your selected sources…',
+    newChat: 'New chat',
+  },
+  hi: {
+    welcomeTitle: 'अपने नोट्स और दस्तावेज़ों से पढ़ाई करें',
+    askPlaceholder: 'अपने चुने हुए स्रोतों से प्रश्न पूछें…',
+    newChat: 'नई चैट',
+  },
+};
+
 export default function App() {
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [mode, setMode] = useState<'supabase' | 'local'>('local');
@@ -156,12 +206,37 @@ export default function App() {
   const [usage, setUsage] = useState<UsageInfo | null>(null);
   const [initialLoading, setInitialLoading] = useState(true);
 
-  // Sidebar & navigation
+  // Persistent Settings (stored in localStorage)
+  const [themePref, setThemePref] = useState<ThemePref>(
+    () => (localStorage.getItem('notbot_theme') as ThemePref) || 'system',
+  );
+  const [uiLang, setUiLang] = useState<UiLang>(
+    () => (localStorage.getItem('notbot_ui_lang') as UiLang) || 'en',
+  );
+  const [dictationLang, setDictationLang] = useState<string>(
+    () => localStorage.getItem('notbot_dictation_lang') || DICTATION_LANGUAGES[0].code,
+  );
+  const [defaultFolder, setDefaultFolder] = useState<string>(
+    () => localStorage.getItem('notbot_default_folder') || 'all',
+  );
+
+  // Sidebar & Library state
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarTab, setSidebarTab] = useState<'library' | 'chats' | 'settings'>('library');
   const [librarySearch, setLibrarySearch] = useState('');
-  const [activeCollectionFilter, setActiveCollectionFilter] = useState<string>('all');
+  const [activeCollectionFilter, setActiveCollectionFilter] = useState<string>(
+    () => localStorage.getItem('notbot_default_folder') || 'all',
+  );
+
+  // Folder creation / rename / delete modals
+  const [folderFormOpen, setFolderFormOpen] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
+  const [folderError, setFolderError] = useState<string | null>(null);
+  const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
+  const [renameFolderText, setRenameFolderText] = useState('');
+  const [deletingFolder, setDeletingFolder] = useState<Collection | null>(null);
+
+  // Document rename
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState('');
 
@@ -174,8 +249,8 @@ export default function App() {
   const [studyOpenMap, setStudyOpenMap] = useState<Record<string, boolean>>({});
   const [studyLoadingId, setStudyLoadingId] = useState<string | null>(null);
 
-  // Upload & note modal
-  const [pendingUploads, setPendingUploads] = useState<PendingUpload[]>([]);
+  // Real Upload Queue
+  const [uploadQueue, setUploadQueue] = useState<UploadQueueItem[]>([]);
   const [uploadBanner, setUploadBanner] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -185,6 +260,9 @@ export default function App() {
   const [noteTitle, setNoteTitle] = useState('');
   const [noteContent, setNoteContent] = useState('');
   const [savingNote, setSavingNote] = useState(false);
+
+  // Confirm Delete All Data
+  const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
 
   // Auth modal
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -201,7 +279,6 @@ export default function App() {
 
   // Voice dictation state
   const speechSupported = useMemo(() => Boolean(getSpeechRecognitionCtor()), []);
-  const [dictationLang, setDictationLang] = useState(DICTATION_LANGUAGES[0].code);
   const [listening, setListening] = useState(false);
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
@@ -211,6 +288,30 @@ export default function App() {
   const imgInputRef = useRef<HTMLInputElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const plusWrapRef = useRef<HTMLDivElement | null>(null);
+
+  // Apply theme preference
+  useEffect(() => {
+    localStorage.setItem('notbot_theme', themePref);
+    const root = document.documentElement;
+    if (themePref === 'system') {
+      const dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+      root.setAttribute('data-theme', dark ? 'dark' : 'light');
+    } else {
+      root.setAttribute('data-theme', themePref);
+    }
+  }, [themePref]);
+
+  useEffect(() => {
+    localStorage.setItem('notbot_ui_lang', uiLang);
+  }, [uiLang]);
+
+  useEffect(() => {
+    localStorage.setItem('notbot_dictation_lang', dictationLang);
+  }, [dictationLang]);
+
+  useEffect(() => {
+    localStorage.setItem('notbot_default_folder', defaultFolder);
+  }, [defaultFolder]);
 
   const activeChat = useMemo(
     () => chats.find((c) => c.id === activeChatId) || chats[0] || null,
@@ -288,38 +389,94 @@ export default function App() {
     return () => document.removeEventListener('mousedown', handleOutsideClick);
   }, [plusMenuOpen]);
 
-  async function handleFilesSelected(files: FileList | null) {
+  function updateQueueItem(id: string, patch: Partial<UploadQueueItem>) {
+    setUploadQueue((prev) => prev.map((it) => (it.id === id ? { ...it, ...patch } : it)));
+  }
+
+  async function processQueueItem(item: UploadQueueItem) {
+    const uploadMode: 'supabase' | 'local' = health?.supabaseConfigured
+      ? 'supabase'
+      : 'local';
+
+    updateQueueItem(item.id, { status: 'uploading', progress: 0, error: undefined });
+
+    try {
+      const res = await uploadFileWithProgress({
+        mode: uploadMode,
+        file: item.file,
+        chatId: item.chatId,
+        collectionId: item.collectionId,
+        onProgress: (pct) => updateQueueItem(item.id, { progress: pct }),
+        onStage: (stage) => updateQueueItem(item.id, { status: stage }),
+        registerAbort: (abortFn) => updateQueueItem(item.id, { abortFn }),
+      });
+
+      updateQueueItem(item.id, { status: 'ready', progress: 100 });
+      setSources((prev) => [res.source, ...prev]);
+      if (res.chat) {
+        setChats((prev) => prev.map((c) => (c.id === res.chat!.id ? res.chat! : c)));
+      }
+      setUploadBanner({
+        type: 'success',
+        text: `${res.source.name} saved and ready (${res.source.statusMessage}).`,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : `Could not upload "${item.name}".`;
+      if (msg === 'CANCELLED') {
+        updateQueueItem(item.id, { status: 'cancelled', error: 'Upload cancelled.' });
+      } else {
+        updateQueueItem(item.id, { status: 'failed', error: msg });
+      }
+    }
+  }
+
+  function handleFilesSelected(files: FileList | null) {
     if (!files || files.length === 0 || !activeChat) return;
     setPlusMenuOpen(false);
     setUploadBanner(null);
+
+    if (health?.supabaseConfigured && !user) {
+      setAuthModalOpen(true);
+      setUploadBanner({
+        type: 'error',
+        text: 'Please sign in first to save uploads to your private cloud library.',
+      });
+      return;
+    }
 
     const targetCol =
       activeCollectionFilter !== 'all' && activeCollectionFilter !== 'unfiled'
         ? activeCollectionFilter
         : null;
 
+    const newItems: UploadQueueItem[] = [];
     for (const file of Array.from(files)) {
-      const pendingId = `${Date.now()}-${Math.random()}`;
-      setPendingUploads((prev) => [...prev, { id: pendingId, name: file.name }]);
-      try {
-        const res = await uploadFileSource(file, activeChat.id, targetCol);
-        setSources((prev) => [res.source, ...prev]);
-        if (res.chat) {
-          setChats((prev) => prev.map((c) => (c.id === res.chat!.id ? res.chat! : c)));
-        }
-        setUploadBanner({
-          type: 'success',
-          text: `${res.source.name}: ${res.source.statusMessage}`,
-        });
-      } catch (err: unknown) {
-        setUploadBanner({
-          type: 'error',
-          text: err instanceof Error ? err.message : `Could not read "${file.name}".`,
-        });
-      } finally {
-        setPendingUploads((prev) => prev.filter((p) => p.id !== pendingId));
-      }
+      const alreadyActive = uploadQueue.some(
+        (q) =>
+          q.name === file.name &&
+          q.sizeBytes === file.size &&
+          ['waiting', 'uploading', 'processing', 'indexing'].includes(q.status),
+      );
+      if (alreadyActive) continue;
+
+      newItems.push({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        file,
+        name: file.name,
+        typeLabel: getFileTypeLabel(file.name),
+        sizeBytes: file.size,
+        status: 'waiting',
+        progress: 0,
+        collectionId: targetCol,
+        chatId: activeChat.id,
+      });
     }
+
+    if (newItems.length === 0) return;
+    setUploadQueue((prev) => [...newItems, ...prev]);
+    newItems.forEach((item) => {
+      void processQueueItem(item);
+    });
   }
 
   async function handleSaveNote(e: React.FormEvent) {
@@ -367,26 +524,65 @@ export default function App() {
 
   async function handleCreateFolder(e: React.FormEvent) {
     e.preventDefault();
-    if (!newFolderName.trim()) return;
+    setFolderError(null);
+    const trimmed = newFolderName.trim();
+    if (!trimmed) {
+      setFolderError('Please enter a folder name.');
+      return;
+    }
+    if (collections.some((c) => c.name.toLowerCase() === trimmed.toLowerCase())) {
+      setFolderError(`A folder named "${trimmed}" already exists.`);
+      return;
+    }
     try {
-      const res = await createCollection(newFolderName.trim());
+      const res = await createCollection(trimmed);
       setCollections((prev) => [...prev, res.collection]);
       setNewFolderName('');
+      setFolderFormOpen(false);
+      setActiveCollectionFilter(res.collection.id);
     } catch (err: unknown) {
-      setUploadBanner({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'Could not create folder.',
-      });
+      setFolderError(err instanceof Error ? err.message : 'Could not create folder.');
     }
   }
 
-  async function handleDeleteFolder(colId: string) {
-    await deleteCollection(colId);
+  async function handleRenameFolderSubmit(colId: string) {
+    const trimmed = renameFolderText.trim();
+    if (!trimmed) {
+      setRenamingFolderId(null);
+      return;
+    }
+    try {
+      const res = await renameCollection(colId, trimmed);
+      setCollections((prev) => prev.map((c) => (c.id === colId ? res.collection : c)));
+      setRenamingFolderId(null);
+      setFolderError(null);
+    } catch (err: unknown) {
+      setFolderError(err instanceof Error ? err.message : 'Could not rename folder.');
+    }
+  }
+
+  async function handleConfirmDeleteFolder(deleteMode: 'unfile' | 'delete_docs') {
+    if (!deletingFolder) return;
+    const colId = deletingFolder.id;
+    const res = await deleteCollection(colId, deleteMode);
     setCollections((prev) => prev.filter((c) => c.id !== colId));
-    setSources((prev) =>
-      prev.map((s) => (s.collectionId === colId ? { ...s, collectionId: null } : s)),
-    );
+    if (deleteMode === 'delete_docs') {
+      const delSet = new Set(res.deletedDocIds);
+      setSources((prev) => prev.filter((s) => !delSet.has(s.id) && s.collectionId !== colId));
+      setChats((prev) =>
+        prev.map((c) => ({
+          ...c,
+          selectedSourceIds: c.selectedSourceIds.filter((id) => !delSet.has(id)),
+        })),
+      );
+    } else {
+      setSources((prev) =>
+        prev.map((s) => (s.collectionId === colId ? { ...s, collectionId: null } : s)),
+      );
+    }
     if (activeCollectionFilter === colId) setActiveCollectionFilter('all');
+    if (defaultFolder === colId) setDefaultFolder('all');
+    setDeletingFolder(null);
   }
 
   async function handleRenameSubmit(sourceId: string) {
@@ -543,7 +739,8 @@ export default function App() {
     const recognition = new Ctor();
     recognition.continuous = true;
     recognition.interimResults = true;
-    recognition.lang = dictationLang;
+    recognition.lang =
+      dictationLang === 'auto' ? navigator.language || 'en-US' : dictationLang;
     baseTextBeforeVoiceRef.current = question.trim() ? `${question.trim()} ` : '';
 
     recognition.onresult = (event) => {
@@ -636,11 +833,15 @@ export default function App() {
     setUsage(fresh.usage);
     setAskError(null);
     setQuestion('');
+    setConfirmDeleteAll(false);
     setUploadBanner({
       type: 'success',
       text: 'All uploaded files, extracted text, and chats have been deleted.',
     });
   }
+
+  const copy = UI_COPY[uiLang];
+  const currentFolderObj = collections.find((c) => c.id === activeCollectionFilter) || null;
 
   return (
     <div className="nb-shell">
@@ -651,9 +852,7 @@ export default function App() {
       >
         <div className="nb-sidebar-top">
           <div className="nb-brand">
-            <div className="nb-logo" aria-hidden="true">
-              N
-            </div>
+            <NotbotLogo size={34} />
             <div>
               <h1 className="nb-title">Notbot</h1>
               <span className="nb-mode-pill">
@@ -701,16 +900,68 @@ export default function App() {
         <div className="nb-sidebar-body">
           {sidebarTab === 'library' && (
             <div className="nb-lib-panel">
-              <div className="nb-search-box">
-                <Search size={14} aria-hidden="true" />
-                <input
-                  type="search"
-                  value={librarySearch}
-                  onChange={(e) => setLibrarySearch(e.target.value)}
-                  placeholder="Search library…"
-                  aria-label="Search library documents"
-                />
+              <div className="nb-lib-header-row">
+                <div className="nb-search-box" style={{ flex: 1 }}>
+                  <Search size={14} aria-hidden="true" />
+                  <input
+                    type="search"
+                    value={librarySearch}
+                    onChange={(e) => setLibrarySearch(e.target.value)}
+                    placeholder="Search library…"
+                    aria-label="Search library documents"
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="nb-btn nb-btn-soft nb-btn-sm"
+                  onClick={() => {
+                    setFolderFormOpen((v) => !v);
+                    setFolderError(null);
+                  }}
+                  aria-expanded={folderFormOpen}
+                  aria-label="Add folder"
+                  title="Create a new folder"
+                >
+                  <FolderPlus size={15} />
+                  <span>+</span>
+                </button>
               </div>
+
+              {/* Inline Add-Folder Form */}
+              {folderFormOpen && (
+                <form className="nb-folder-popover" onSubmit={handleCreateFolder}>
+                  <label className="nb-muted-sm" htmlFor="nb-new-folder-input">
+                    Create folder
+                  </label>
+                  <div className="nb-new-folder">
+                    <input
+                      id="nb-new-folder-input"
+                      type="text"
+                      value={newFolderName}
+                      autoFocus
+                      onChange={(e) => {
+                        setNewFolderName(e.target.value);
+                        setFolderError(null);
+                      }}
+                      placeholder="e.g. Biology, History"
+                    />
+                    <button type="submit" className="nb-btn nb-btn-primary nb-btn-sm">
+                      Add
+                    </button>
+                    <button
+                      type="button"
+                      className="nb-btn nb-btn-soft nb-btn-sm"
+                      onClick={() => {
+                        setFolderFormOpen(false);
+                        setFolderError(null);
+                      }}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                  {folderError && <div className="nb-field-error">{folderError}</div>}
+                </form>
+              )}
 
               {/* Collections / Folders */}
               <div className="nb-folder-row">
@@ -730,48 +981,141 @@ export default function App() {
                 </button>
                 {collections.map((col) => (
                   <span key={col.id} className="nb-folder-chip-wrap">
-                    <button
-                      type="button"
-                      className={`nb-folder-chip ${activeCollectionFilter === col.id ? 'is-active' : ''}`}
-                      onClick={() => setActiveCollectionFilter(col.id)}
-                    >
-                      <Folder size={12} />
-                      <span>{col.name}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="nb-folder-del"
-                      onClick={() => handleDeleteFolder(col.id)}
-                      aria-label={`Delete folder ${col.name}`}
-                    >
-                      <X size={11} />
-                    </button>
+                    {renamingFolderId === col.id ? (
+                      <input
+                        type="text"
+                        className="nb-rename-input"
+                        value={renameFolderText}
+                        autoFocus
+                        onChange={(e) => setRenameFolderText(e.target.value)}
+                        onBlur={() => handleRenameFolderSubmit(col.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') handleRenameFolderSubmit(col.id);
+                          if (e.key === 'Escape') setRenamingFolderId(null);
+                        }}
+                        aria-label={`Rename folder ${col.name}`}
+                      />
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className={`nb-folder-chip ${activeCollectionFilter === col.id ? 'is-active' : ''}`}
+                          onClick={() => setActiveCollectionFilter(col.id)}
+                        >
+                          <Folder size={12} />
+                          <span>{col.name}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="nb-folder-del"
+                          onClick={() => {
+                            setRenamingFolderId(col.id);
+                            setRenameFolderText(col.name);
+                          }}
+                          aria-label={`Rename folder ${col.name}`}
+                          title="Rename folder"
+                        >
+                          <Pencil size={10} />
+                        </button>
+                        <button
+                          type="button"
+                          className="nb-folder-del"
+                          onClick={() => setDeletingFolder(col)}
+                          aria-label={`Delete folder ${col.name}`}
+                          title="Delete folder"
+                        >
+                          <X size={11} />
+                        </button>
+                      </>
+                    )}
                   </span>
                 ))}
               </div>
 
-              <form className="nb-new-folder" onSubmit={handleCreateFolder}>
-                <input
-                  type="text"
-                  value={newFolderName}
-                  onChange={(e) => setNewFolderName(e.target.value)}
-                  placeholder="New folder (e.g. Biology)"
-                  aria-label="New folder name"
-                />
-                <button
-                  type="submit"
-                  className="nb-icon-btn"
-                  disabled={!newFolderName.trim()}
-                  aria-label="Create folder"
-                >
-                  <FolderPlus size={15} />
-                </button>
-              </form>
+              {currentFolderObj && (
+                <div className="nb-folder-banner">
+                  <Folder size={13} />
+                  <span>Viewing folder: <strong>{currentFolderObj.name}</strong></span>
+                </div>
+              )}
+
+              {/* Upload Queue with Real Progress */}
+              {uploadQueue.length > 0 && (
+                <div className="nb-upload-queue" aria-label="Upload progress">
+                  {uploadQueue.map((item) => (
+                    <div key={item.id} className={`nb-queue-card is-${item.status}`}>
+                      <div className="nb-queue-top">
+                        <span className="nb-queue-name" title={item.name}>
+                          {item.name}
+                        </span>
+                        <span className="nb-queue-badge">{item.typeLabel}</span>
+                      </div>
+                      <div className="nb-queue-meta">
+                        <span>{formatBytes(item.sizeBytes)}</span>
+                        <span>·</span>
+                        <span>
+                          {item.status === 'waiting' && 'Waiting…'}
+                          {item.status === 'uploading' && `Uploading ${item.progress}%`}
+                          {item.status === 'processing' && 'Processing…'}
+                          {item.status === 'indexing' && 'Indexing…'}
+                          {item.status === 'ready' && 'Ready'}
+                          {item.status === 'failed' && 'Failed'}
+                          {item.status === 'cancelled' && 'Cancelled'}
+                        </span>
+                      </div>
+                      {['uploading', 'processing', 'indexing'].includes(item.status) && (
+                        <div className="nb-progress-track">
+                          <div
+                            className="nb-progress-fill"
+                            style={{ width: `${item.progress}%` }}
+                          />
+                        </div>
+                      )}
+                      {item.error && <div className="nb-field-error">{item.error}</div>}
+                      <div className="nb-queue-actions">
+                        {item.status === 'uploading' && item.abortFn && (
+                          <button
+                            type="button"
+                            className="nb-btn nb-btn-soft nb-btn-xs"
+                            onClick={() => item.abortFn?.()}
+                          >
+                            Cancel
+                          </button>
+                        )}
+                        {(item.status === 'failed' || item.status === 'cancelled') && (
+                          <button
+                            type="button"
+                            className="nb-btn nb-btn-soft nb-btn-xs"
+                            onClick={() => void processQueueItem(item)}
+                          >
+                            <RotateCcw size={11} /> Retry
+                          </button>
+                        )}
+                        {['ready', 'failed', 'cancelled'].includes(item.status) && (
+                          <button
+                            type="button"
+                            className="nb-btn nb-btn-soft nb-btn-xs"
+                            onClick={() =>
+                              setUploadQueue((prev) => prev.filter((q) => q.id !== item.id))
+                            }
+                          >
+                            Dismiss
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
 
               <div className="nb-lib-list">
                 {filteredLibrarySources.length === 0 ? (
                   <div className="nb-lib-empty">
+                    <NotbotLogo size={36} />
                     <p>No documents here yet.</p>
+                    <p className="nb-muted-sm">
+                      PDF, DOCX, TXT, MD, PNG, JPG · Max {health?.maxFileSizeMb || 20} MB
+                    </p>
                     <button
                       type="button"
                       className="nb-btn nb-btn-soft"
@@ -859,10 +1203,10 @@ export default function App() {
                             }
                             aria-label={`Folder for ${src.name}`}
                           >
-                            <option value="">No folder</option>
+                            <option value="">No folder (Unfiled)</option>
                             {collections.map((c) => (
                               <option key={c.id} value={c.id}>
-                                {c.name}
+                                Folder: {c.name}
                               </option>
                             ))}
                           </select>
@@ -883,7 +1227,7 @@ export default function App() {
                 onClick={() => handleNewChat(true)}
               >
                 <MessageSquarePlus size={16} />
-                <span>New chat</span>
+                <span>{copy.newChat}</span>
               </button>
               <div className="nb-history-list">
                 {chats.map((c) => (
@@ -906,13 +1250,16 @@ export default function App() {
 
           {sidebarTab === 'settings' && (
             <div className="nb-settings-panel">
+              {/* 1. Profile */}
               <div className="nb-settings-card">
                 <h3>
-                  <User size={15} /> Account
+                  <User size={15} /> Profile
                 </h3>
                 {user ? (
                   <>
-                    <p className="nb-muted-sm">Signed in as {user.email}</p>
+                    <p className="nb-muted-sm">
+                      Signed in as <strong>{user.email}</strong> (Cloud Sync active).
+                    </p>
                     <button
                       type="button"
                       className="nb-btn nb-btn-soft nb-full-btn"
@@ -938,53 +1285,177 @@ export default function App() {
                   </>
                 ) : (
                   <p className="nb-muted-sm">
-                    Cloud sign-in (Supabase) is not configured yet. Files are stored in your local
-                    browser session on this server.
+                    Cloud sign-in (Supabase) is not configured on this server. Using local browser
+                    session.
                   </p>
                 )}
               </div>
 
-              {usage && (
-                <div className="nb-settings-card">
-                  <h3>Daily Usage</h3>
-                  <p className="nb-muted-sm">
-                    Questions today: <strong>{usage.questionCount}</strong> / {usage.questionLimit}
-                  </p>
-                  <p className="nb-muted-sm">
-                    Uploads today: <strong>{usage.uploadCount}</strong> / {usage.uploadLimit}
-                  </p>
-                </div>
-              )}
-
+              {/* 2. Appearance */}
               <div className="nb-settings-card">
                 <h3>
-                  <ShieldCheck size={15} /> Privacy &amp; AI Terms
+                  <Sun size={15} /> Appearance
                 </h3>
+                <div className="nb-seg-control" role="group" aria-label="Theme">
+                  {(
+                    [
+                      { id: 'light', label: 'Light', icon: <Sun size={13} /> },
+                      { id: 'dark', label: 'Dark', icon: <Moon size={13} /> },
+                      { id: 'system', label: 'System', icon: <Monitor size={13} /> },
+                    ] as const
+                  ).map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      className={`nb-seg-btn ${themePref === t.id ? 'is-active' : ''}`}
+                      onClick={() => setThemePref(t.id)}
+                    >
+                      {t.icon}
+                      <span>{t.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* 3. Language & Voice */}
+              <div className="nb-settings-card">
+                <h3>
+                  <Languages size={15} /> Language &amp; Voice
+                </h3>
+                <label className="nb-field">
+                  <span>Interface language</span>
+                  <select
+                    value={uiLang}
+                    onChange={(e) => setUiLang(e.target.value as UiLang)}
+                  >
+                    <option value="en">English</option>
+                    <option value="hi">Hindi (हिन्दी)</option>
+                  </select>
+                </label>
+                <label className="nb-field">
+                  <span>Preferred voice dictation language</span>
+                  <select
+                    value={dictationLang}
+                    onChange={(e) => setDictationLang(e.target.value)}
+                  >
+                    <option value="auto">Auto (Browser language)</option>
+                    {DICTATION_LANGUAGES.map((l) => (
+                      <option key={l.code} value={l.code}>
+                        {l.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              {/* 4. Library Preferences */}
+              <div className="nb-settings-card">
+                <h3>
+                  <BookOpen size={15} /> Library
+                </h3>
+                <label className="nb-field">
+                  <span>Default folder on open</span>
+                  <select
+                    value={defaultFolder}
+                    onChange={(e) => {
+                      setDefaultFolder(e.target.value);
+                      setActiveCollectionFilter(e.target.value);
+                    }}
+                  >
+                    <option value="all">All documents</option>
+                    <option value="unfiled">Unfiled</option>
+                    {collections.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
                 <p className="nb-muted-sm">
-                  Your files are stored privately and never modified. Only relevant passages are
-                  sent to the configured AI service ({health?.modelName || 'Gemini'}) on the server.
+                  Supported: PDF, DOCX, TXT, MD, PNG, JPG, Notes · Max{' '}
+                  {health?.maxFileSizeMb || 20} MB per file.
+                </p>
+              </div>
+
+              {/* 5. Usage & Service Status */}
+              <div className="nb-settings-card">
+                <h3>Usage &amp; Service Status</h3>
+                <p className="nb-muted-sm">
+                  AI Service:{' '}
+                  <strong>
+                    {health?.modelConfigured
+                      ? `Connected (${health.modelName})`
+                      : 'Demo Mode (no API key set)'}
+                  </strong>
                 </p>
                 <p className="nb-muted-sm">
-                  If using a Free Tier Gemini API key, Google’s API terms allow Google to use prompts
-                  for product improvement unless you are on a paid/zero-data-retention billing plan.
+                  Cloud Storage:{' '}
+                  <strong>
+                    {health?.supabaseConfigured ? 'Supabase Private Bucket' : 'Local Disk'}
+                  </strong>
+                </p>
+                {usage && (
+                  <>
+                    <p className="nb-muted-sm">
+                      Questions today: <strong>{usage.questionCount}</strong> /{' '}
+                      {usage.questionLimit}
+                    </p>
+                    <p className="nb-muted-sm">
+                      Uploads today: <strong>{usage.uploadCount}</strong> / {usage.uploadLimit}
+                    </p>
+                  </>
+                )}
+              </div>
+
+              {/* 6. Privacy & Data */}
+              <div className="nb-settings-card">
+                <h3>
+                  <ShieldCheck size={15} /> Privacy &amp; Data
+                </h3>
+                <p className="nb-muted-sm">
+                  Original files are stored privately and never modified. Only relevant passages
+                  are sent to the server-side AI model.
                 </p>
                 <button
                   type="button"
                   className="nb-btn nb-btn-soft nb-full-btn"
                   onClick={handleLoadDemo}
-                  style={{ marginBottom: 8 }}
                 >
                   <Sparkles size={14} />
                   <span>Load Demo Library</span>
                 </button>
-                <button
-                  type="button"
-                  className="nb-btn nb-btn-danger nb-full-btn"
-                  onClick={handleDeleteAllData}
-                >
-                  <Trash2 size={14} />
-                  <span>Delete all my files &amp; chats</span>
-                </button>
+                {!confirmDeleteAll ? (
+                  <button
+                    type="button"
+                    className="nb-btn nb-btn-danger nb-full-btn"
+                    onClick={() => setConfirmDeleteAll(true)}
+                  >
+                    <Trash2 size={14} />
+                    <span>Delete all my data</span>
+                  </button>
+                ) : (
+                  <div className="nb-confirm-box">
+                    <p className="nb-muted-sm">
+                      This permanently deletes all your files, extracted text, folders, and chats.
+                    </p>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        type="button"
+                        className="nb-btn nb-btn-danger nb-btn-sm"
+                        onClick={handleDeleteAllData}
+                      >
+                        Confirm delete
+                      </button>
+                      <button
+                        type="button"
+                        className="nb-btn nb-btn-soft nb-btn-sm"
+                        onClick={() => setConfirmDeleteAll(false)}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -1034,7 +1505,7 @@ export default function App() {
               onClick={() => handleNewChat(true)}
             >
               <MessageSquarePlus size={15} />
-              <span className="nb-hide-xs">New chat</span>
+              <span className="nb-hide-xs">{copy.newChat}</span>
             </button>
           </div>
         </header>
@@ -1051,33 +1522,24 @@ export default function App() {
           </div>
         )}
 
-        {/* Upload progress & status */}
-        {(pendingUploads.length > 0 || uploadBanner) && (
+        {uploadBanner && (
           <div className="nb-status-strip">
-            {pendingUploads.map((p) => (
-              <div key={p.id} className="nb-source-pill is-reading">
-                <Loader2 size={14} className="nb-spin" />
-                <span>Reading {p.name}…</span>
-              </div>
-            ))}
-            {uploadBanner && (
-              <div
-                className={`nb-inline-alert ${
-                  uploadBanner.type === 'error' ? 'is-error' : 'is-success'
-                }`}
-                role="status"
+            <div
+              className={`nb-inline-alert ${
+                uploadBanner.type === 'error' ? 'is-error' : 'is-success'
+              }`}
+              role="status"
+            >
+              <span>{uploadBanner.text}</span>
+              <button
+                type="button"
+                className="nb-icon-btn"
+                onClick={() => setUploadBanner(null)}
+                aria-label="Dismiss"
               >
-                <span>{uploadBanner.text}</span>
-                <button
-                  type="button"
-                  className="nb-icon-btn"
-                  onClick={() => setUploadBanner(null)}
-                  aria-label="Dismiss"
-                >
-                  <X size={14} />
-                </button>
-              </div>
-            )}
+                <X size={14} />
+              </button>
+            </div>
           </div>
         )}
 
@@ -1085,16 +1547,20 @@ export default function App() {
         <main className="nb-chat-area" aria-live="polite">
           {initialLoading ? (
             <div className="nb-empty-state">
-              <Loader2 size={28} className="nb-spin" />
+              <NotbotLogo size={48} />
               <p>Opening Notbot…</p>
             </div>
           ) : !activeChat || activeChat.messages.length === 0 ? (
             <div className="nb-empty-state">
               <div className="nb-empty-card">
-                <h2>Study with your own sources</h2>
+                <div style={{ marginBottom: 12, display: 'inline-block' }}>
+                  <NotbotLogo size={52} />
+                </div>
+                <h2>{copy.welcomeTitle}</h2>
                 <p>
-                  Upload PDFs, Word docs, images of handwritten notes, or paste text. Notbot answers
-                  only from your selected sources and shows the exact highlighted page.
+                  Upload PDFs, Word docs, images of handwritten notes, or paste text (up to{' '}
+                  {health?.maxFileSizeMb || 20} MB). Notbot answers only from your selected sources
+                  and shows the exact highlighted page.
                 </p>
                 <div className="nb-empty-actions">
                   <button
@@ -1152,9 +1618,7 @@ export default function App() {
                       </div>
                     ) : (
                       <div
-                        className={`nb-visual-answer ${
-                          hasCitations ? 'has-preview' : ''
-                        }`}
+                        className={`nb-visual-answer ${hasCitations ? 'has-preview' : ''}`}
                       >
                         <div className="nb-answer-col">
                           <div className="nb-answer-head">
@@ -1411,7 +1875,7 @@ export default function App() {
               }}
               placeholder={
                 selectedSources.length > 0
-                  ? 'Ask a question about your selected sources…'
+                  ? copy.askPlaceholder
                   : 'Select a source or tap + to add documents…'
               }
               aria-label="Ask a question"
@@ -1428,6 +1892,7 @@ export default function App() {
                   aria-label="Dictation language"
                   disabled={listening || asking}
                 >
+                  <option value="auto">Auto</option>
                   {DICTATION_LANGUAGES.map((l) => (
                     <option key={l.code} value={l.code}>
                       {l.shortLabel}
@@ -1465,6 +1930,52 @@ export default function App() {
           </form>
         </footer>
       </div>
+
+      {/* Delete Folder Confirmation Modal */}
+      {deletingFolder && (
+        <div
+          className="nb-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Delete folder"
+          onClick={() => setDeletingFolder(null)}
+        >
+          <div className="nb-modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="nb-modal-header">
+              <h3>Delete folder “{deletingFolder.name}”?</h3>
+              <button
+                type="button"
+                className="nb-icon-btn"
+                onClick={() => setDeletingFolder(null)}
+                aria-label="Close"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="nb-modal-body">
+              <p className="nb-muted-sm">
+                Choose what should happen to any documents currently inside this folder:
+              </p>
+            </div>
+            <div className="nb-modal-footer">
+              <button
+                type="button"
+                className="nb-btn nb-btn-soft"
+                onClick={() => handleConfirmDeleteFolder('unfile')}
+              >
+                Keep documents (move to Unfiled)
+              </button>
+              <button
+                type="button"
+                className="nb-btn nb-btn-danger"
+                onClick={() => handleConfirmDeleteFolder('delete_docs')}
+              >
+                Delete folder &amp; its documents
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Add / Paste Notes Modal */}
       {noteModalOpen && (
@@ -1600,7 +2111,9 @@ export default function App() {
                   setAuthInfo(null);
                 }}
               >
-                {authMode === 'signin' ? 'Need an account? Sign up' : 'Already have an account? Sign in'}
+                {authMode === 'signin'
+                  ? 'Need an account? Sign up'
+                  : 'Already have an account? Sign in'}
               </button>
               <button type="submit" className="nb-btn nb-btn-primary" disabled={authBusy}>
                 {authBusy ? 'Please wait…' : authMode === 'signin' ? 'Sign in' : 'Create account'}

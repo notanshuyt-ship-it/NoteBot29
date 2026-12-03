@@ -15,11 +15,15 @@ import {
   checkAndIncrementUsage,
   createCollection,
   createNewChat,
+  createSignedUploadTarget,
   deleteAllAccountData,
   deleteCollection,
   deleteDocument,
+  downloadFromPrivateStorage,
   getPrivateFileBytes,
   getWorkspace,
+  removeFromPrivateStorage,
+  renameCollection,
   resolveRequestAuth,
   saveNewDocument,
   saveStudyNoteToMessage,
@@ -27,7 +31,10 @@ import {
   updateDocumentMetadata,
   type RequestAuth,
 } from './repository.js';
-import { retrieveRelevantPassages } from './retrieval.js';
+import {
+  resolveFollowUpQuery,
+  retrieveRelevantPassages,
+} from './retrieval.js';
 import { loadWorkspace, saveWorkspace } from './storage.js';
 import { getSupabaseAnonClient } from './supabaseClient.js';
 import type { ChatMessage, SourceDocument } from './types.js';
@@ -231,18 +238,151 @@ app.post('/api/collections', withAuth, async (req: AuthedRequest, res) => {
   }
 });
 
-app.delete('/api/collections/:collectionId', withAuth, async (req: AuthedRequest, res) => {
-  await deleteCollection(req.auth!, String(req.params.collectionId));
-  res.json({ ok: true });
+app.patch('/api/collections/:collectionId', withAuth, async (req: AuthedRequest, res) => {
+  try {
+    const col = await renameCollection(
+      req.auth!,
+      String(req.params.collectionId),
+      String(req.body?.name || ''),
+    );
+    res.json({ collection: col });
+  } catch (err: unknown) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Could not rename folder.',
+    });
+  }
 });
 
-// Upload file source
+app.delete('/api/collections/:collectionId', withAuth, async (req: AuthedRequest, res) => {
+  const mode = req.query.mode === 'delete_docs' ? 'delete_docs' : 'unfile';
+  const deletedDocIds = await deleteCollection(
+    req.auth!,
+    String(req.params.collectionId),
+    mode,
+  );
+  res.json({ ok: true, deletedDocIds });
+});
+
+// Direct-to-Supabase signed upload URL (Step 1 of cloud upload)
+app.post('/api/sources/upload-url', withAuth, async (req: AuthedRequest, res) => {
+  const auth = req.auth!;
+  if (!isSupabaseConfigured() || auth.mode !== 'supabase') {
+    res.status(401).json({
+      error: 'Please sign in to upload documents to your private cloud library.',
+    });
+    return;
+  }
+
+  const fileName = sanitizeFileName(String(req.body?.fileName || 'document'));
+  const sizeBytes = Number(req.body?.sizeBytes || 0);
+  if (sizeBytes <= 0) {
+    res.status(400).json({ error: `"${fileName}" is empty.` });
+    return;
+  }
+  if (sizeBytes > config.maxFileSizeBytes) {
+    res.status(400).json({
+      error: `"${fileName}" is too large (limit is ${config.maxFileSizeMb} MB).`,
+    });
+    return;
+  }
+
+  try {
+    await checkAndIncrementUsage(auth, 'upload');
+    const target = await createSignedUploadTarget(auth, fileName);
+    res.json({ ...target, safeName: fileName });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Could not prepare upload.';
+    res.status(/limit/i.test(msg) ? 429 : 400).json({ error: msg });
+  }
+});
+
+// Ingest after direct-to-Supabase upload (Step 2: validate magic bytes, extract, index)
+app.post('/api/sources/ingest', withAuth, async (req: AuthedRequest, res) => {
+  const auth = req.auth!;
+  if (!isSupabaseConfigured() || auth.mode !== 'supabase' || !auth.user) {
+    res.status(401).json({ error: 'Sign in required.' });
+    return;
+  }
+
+  const documentId = String(req.body?.documentId || '');
+  const storagePath = String(req.body?.storagePath || '');
+  const safeName = sanitizeFileName(String(req.body?.fileName || 'document'));
+  const sizeBytes = Number(req.body?.sizeBytes || 0);
+  const collectionId = (req.body?.collectionId as string | undefined) || null;
+
+  if (!documentId || !storagePath.startsWith(`${auth.user.id}/`)) {
+    res.status(403).json({ error: 'Invalid upload path for this account.' });
+    return;
+  }
+
+  try {
+    const buffer = await downloadFromPrivateStorage(storagePath);
+    const validation = validateUploadedFile(buffer, safeName);
+    if (!validation.valid || !validation.kind || !validation.detectedMime) {
+      await removeFromPrivateStorage(storagePath);
+      res.status(400).json({ error: validation.error || 'Invalid file.' });
+      return;
+    }
+
+    const extraction = await extractSourceContent(
+      buffer,
+      validation.kind,
+      validation.detectedMime,
+    );
+
+    const ws = await getWorkspace(auth);
+    const chatId = (req.body?.chatId as string | undefined) || ws.activeChatId;
+
+    const doc: SourceDocument = {
+      id: documentId,
+      name: safeName,
+      kind: validation.kind,
+      mimeType: validation.detectedMime,
+      sizeBytes: sizeBytes || buffer.length,
+      status: extraction.status,
+      statusMessage: extraction.statusMessage,
+      warning: extraction.warning,
+      createdAt: new Date().toISOString(),
+      collectionId,
+      originalFileName: safeName,
+      storagePath,
+      pageCount: extraction.pages.length,
+      pages: extraction.pages,
+    };
+
+    if (extraction.status === 'error') {
+      // Keep original file & save error status so user can inspect or retry
+      await saveNewDocument(auth, doc, null, chatId);
+      res.status(422).json({
+        error: extraction.statusMessage,
+        status: 'error',
+        source: summarizeSource(doc),
+      });
+      return;
+    }
+
+    const result = await saveNewDocument(auth, doc, null, chatId);
+    res.status(201).json({ source: summarizeSource(result.source), chat: result.chat });
+  } catch (err: unknown) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Could not process uploaded file.',
+    });
+  }
+});
+
+// Upload file source (Local mode or fallback)
 app.post(
   '/api/sources/upload',
   withAuth,
   upload.single('file'),
   async (req: AuthedRequest, res) => {
     const auth = req.auth!;
+    if (isSupabaseConfigured() && config.isVercel && auth.mode !== 'supabase') {
+      res.status(401).json({
+        error: 'Please sign in to upload documents to your private cloud library.',
+      });
+      return;
+    }
     const file = req.file;
     if (!file) {
       res.status(400).json({ error: 'Please choose a file to upload.' });
@@ -496,7 +636,11 @@ app.post('/api/chats/:chatId/ask', withAuth, async (req: AuthedRequest, res) => 
       const demo = generateDemoAnswer(question, selectedSources);
       answerPayload = demo;
     } else {
-      const passages = retrieveRelevantPassages(selectedSources, question);
+      const resolved = resolveFollowUpQuery(question, chat.messages);
+      const passages = retrieveRelevantPassages(
+        selectedSources,
+        resolved.retrievalQuery,
+      );
       const live = await generateGroundedAnswer({
         question,
         selectedSources,

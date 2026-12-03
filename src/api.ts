@@ -140,10 +140,175 @@ export async function createCollection(name: string): Promise<{ collection: Coll
   });
 }
 
-export async function deleteCollection(collectionId: string): Promise<void> {
-  await apiFetch(`/api/collections/${encodeURIComponent(collectionId)}`, {
-    method: 'DELETE',
+export async function renameCollection(
+  collectionId: string,
+  name: string,
+): Promise<{ collection: Collection }> {
+  return apiFetch(`/api/collections/${encodeURIComponent(collectionId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
   });
+}
+
+export async function deleteCollection(
+  collectionId: string,
+  mode: 'unfile' | 'delete_docs' = 'unfile',
+): Promise<{ ok: boolean; deletedDocIds: string[] }> {
+  return apiFetch(
+    `/api/collections/${encodeURIComponent(collectionId)}?mode=${mode}`,
+    {
+      method: 'DELETE',
+    },
+  );
+}
+
+export interface UploadProgressCallbacks {
+  mode: 'supabase' | 'local';
+  file: File;
+  chatId: string;
+  collectionId?: string | null;
+  onProgress: (percent: number) => void;
+  onStage: (stage: 'uploading' | 'processing' | 'indexing') => void;
+  registerAbort: (abortFn: () => void) => void;
+}
+
+function xhrUpload(
+  method: 'POST' | 'PUT',
+  url: string,
+  body: Document | XMLHttpRequestBodyInit,
+  headers: Record<string, string>,
+  onProgress: (percent: number) => void,
+  onUploadComplete: () => void,
+  registerAbort: (abortFn: () => void) => void,
+): Promise<{ status: number; responseText: string; sessionHeader: string | null }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    registerAbort(() => xhr.abort());
+
+    xhr.open(method, url, true);
+    for (const [k, v] of Object.entries(headers)) {
+      xhr.setRequestHeader(k, v);
+    }
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && ev.total > 0) {
+        onProgress(Math.min(100, Math.round((ev.loaded / ev.total) * 100)));
+      }
+    };
+
+    xhr.upload.onload = () => {
+      onProgress(100);
+      onUploadComplete();
+    };
+
+    xhr.onload = () => {
+      resolve({
+        status: xhr.status,
+        responseText: xhr.responseText,
+        sessionHeader: xhr.getResponseHeader('x-notbot-session'),
+      });
+    };
+
+    xhr.onerror = () => reject(new Error('Network error while uploading. Check your connection and retry.'));
+    xhr.onabort = () => reject(new Error('CANCELLED'));
+    xhr.send(body);
+  });
+}
+
+export async function uploadFileWithProgress(
+  params: UploadProgressCallbacks,
+): Promise<{ source: SourceSummary; chat?: ChatSession }> {
+  const { mode, file, chatId, collectionId, onProgress, onStage, registerAbort } = params;
+
+  if (mode === 'supabase') {
+    onStage('uploading');
+    const target = await apiFetch<{
+      documentId: string;
+      storagePath: string;
+      signedUrl: string;
+      safeName: string;
+    }>('/api/sources/upload-url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fileName: file.name,
+        mimeType: file.type,
+        sizeBytes: file.size,
+        collectionId: collectionId || null,
+      }),
+    });
+
+    let aborted = false;
+    registerAbort(() => {
+      aborted = true;
+    });
+
+    const putRes = await xhrUpload(
+      'PUT',
+      target.signedUrl,
+      file,
+      { 'Content-Type': file.type || 'application/octet-stream' },
+      onProgress,
+      () => onStage('processing'),
+      registerAbort,
+    );
+
+    if (aborted) throw new Error('CANCELLED');
+    if (putRes.status < 200 || putRes.status >= 300) {
+      let msg = `Cloud storage upload failed (${putRes.status}).`;
+      try {
+        const parsed = JSON.parse(putRes.responseText) as { message?: string; error?: string };
+        if (parsed.message || parsed.error) msg = parsed.message || parsed.error || msg;
+      } catch {
+        // keep status message
+      }
+      throw new Error(msg);
+    }
+
+    onStage('indexing');
+    return apiFetch<{ source: SourceSummary; chat?: ChatSession }>('/api/sources/ingest', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        documentId: target.documentId,
+        storagePath: target.storagePath,
+        fileName: target.safeName,
+        sizeBytes: file.size,
+        chatId,
+        collectionId: collectionId || null,
+      }),
+    });
+  }
+
+  // Local mode XHR upload with real byte progress
+  onStage('uploading');
+  const form = new FormData();
+  form.append('file', file);
+  form.append('chatId', chatId);
+  if (collectionId) form.append('collectionId', collectionId);
+
+  const res = await xhrUpload(
+    'POST',
+    '/api/sources/upload',
+    form,
+    getAuthHeaders(),
+    onProgress,
+    () => onStage('processing'),
+    registerAbort,
+  );
+
+  if (res.sessionHeader) saveSessionKey(res.sessionHeader);
+  let parsed: { source?: SourceSummary; chat?: ChatSession; error?: string } = {};
+  try {
+    parsed = JSON.parse(res.responseText);
+  } catch {
+    // ignore
+  }
+  if (res.status < 200 || res.status >= 300 || !parsed.source) {
+    throw new Error(parsed.error || `Upload failed (${res.status}).`);
+  }
+  return { source: parsed.source, chat: parsed.chat };
 }
 
 export async function uploadFileSource(

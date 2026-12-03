@@ -15,6 +15,61 @@ function clamp01(n: number): number {
   return Math.max(0, Math.min(1, n));
 }
 
+function normalizePageText(text: string): string {
+  return text
+    .replace(/\r\n/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Detects if extracted PDF text is empty or clearly garbled (e.g. broken font encoding).
+ * Never rejects short pages, tables, or non-English scripts (Hindi, Arabic, CJK, etc.).
+ */
+export function isUsableExtractedText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+
+  let replacementCount = 0;
+  let controlCount = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code === 0xfffd) replacementCount++;
+    if (code < 32 && code !== 9 && code !== 10 && code !== 13) controlCount++;
+  }
+
+  if (replacementCount / trimmed.length > 0.2) return false;
+  if (controlCount / trimmed.length > 0.1) return false;
+  return true;
+}
+
+function parseJsonSafe<T>(raw: string): T | null {
+  const trimmed = raw.trim();
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    const match = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (match?.[1]) {
+      try {
+        return JSON.parse(match[1].trim()) as T;
+      } catch {
+        return null;
+      }
+    }
+    const first = trimmed.indexOf('{');
+    const last = trimmed.lastIndexOf('}');
+    if (first >= 0 && last > first) {
+      try {
+        return JSON.parse(trimmed.slice(first, last + 1)) as T;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
 function splitIntoSections(
   text: string,
   labelPrefix: 'Section' | 'Lines',
@@ -40,7 +95,6 @@ function splitIntoSections(
     return pages;
   }
 
-  // DOCX: split on paragraph boundaries around ~1600 chars
   const paragraphs = normalized.split(/\n{2,}/);
   const pages: SourcePage[] = [];
   let current = '';
@@ -71,57 +125,113 @@ function splitIntoSections(
   return pages;
 }
 
+interface PdfOcrResult {
+  pages: Map<number, { text: string; note?: string; uncertain?: boolean }>;
+  errorMessage?: string;
+}
+
 async function ocrScannedPdfWithGemini(
   buffer: Buffer,
   scannedPageNumbers: number[],
-): Promise<Map<number, { text: string; note?: string }>> {
-  const results = new Map<number, { text: string; note?: string }>();
-  if (!config.geminiApiKey || scannedPageNumbers.length === 0) return results;
-
-  try {
-    const ai = new GoogleGenAI({ apiKey: config.geminiApiKey });
-    const response = await ai.models.generateContent({
-      model: config.geminiModel,
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              inlineData: {
-                mimeType: 'application/pdf',
-                data: buffer.toString('base64'),
-              },
-            },
-            {
-              text: `Transcribe ONLY the visible text from these 1-based page numbers of the attached PDF: ${scannedPageNumbers.join(', ')}.
-Never invent or guess unreadable text. If a page is blank or illegible, return empty text and explain in note.
-Return strict JSON only: {"pages":[{"pageNumber":1,"text":"...","note":"optional legibility note"}]}`,
-            },
-          ],
-        },
-      ],
-      config: {
-        responseMimeType: 'application/json',
-      },
-    });
-
-    const raw = response.text?.trim();
-    if (!raw) return results;
-    const parsed = JSON.parse(raw) as {
-      pages?: Array<{ pageNumber: number; text?: string; note?: string }>;
-    };
-    for (const p of parsed.pages || []) {
-      if (typeof p.pageNumber === 'number') {
-        results.set(p.pageNumber, {
-          text: (p.text || '').trim(),
-          note: p.note?.trim() || undefined,
-        });
-      }
-    }
-  } catch {
-    // Graceful fallback: caller handles unread scanned pages honestly
+): Promise<PdfOcrResult> {
+  const results = new Map<number, { text: string; note?: string; uncertain?: boolean }>();
+  if (!config.geminiApiKey || scannedPageNumbers.length === 0) {
+    return { pages: results };
   }
-  return results;
+
+  const ai = new GoogleGenAI({ apiKey: config.geminiApiKey });
+  const modelsToTry =
+    config.geminiModel === 'gemini-4-hydrogen'
+      ? [config.geminiModel, 'gemini-3.5-flash-lite']
+      : [config.geminiModel];
+
+  // Process in small batches (up to 5 pages per call) to fit Vercel timeouts and token limits
+  const batchSize = 5;
+  let lastErrorMsg: string | undefined;
+
+  for (let i = 0; i < scannedPageNumbers.length; i += batchSize) {
+    const batch = scannedPageNumbers.slice(i, i + batchSize);
+    const prompt = `Transcribe ONLY the visible printed text and handwriting from these 1-based page numbers of the attached PDF: ${batch.join(', ')}.
+Rules:
+- Preserve headings, lists, tables, and line order where practical.
+- Never summarize or invent unreadable words. If a word is unclear, write [unclear] and explain in note.
+- If a page is blank or illegible, return empty text and explain in note.
+Return strict JSON only:
+{"pages":[{"pageNumber":1,"text":"...","unclear":false,"note":"optional legibility note"}]}`;
+
+    let batchSucceeded = false;
+    for (const model of modelsToTry) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const response = await ai.models.generateContent({
+            model,
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'application/pdf',
+                      data: buffer.toString('base64'),
+                    },
+                  },
+                  { text: prompt },
+                ],
+              },
+            ],
+            config: {
+              responseMimeType: 'application/json',
+            },
+          });
+
+          const raw = response.text?.trim();
+          if (!raw) {
+            lastErrorMsg = 'OCR service returned an empty response.';
+            continue;
+          }
+          const parsed = parseJsonSafe<{
+            pages?: Array<{
+              pageNumber: number;
+              text?: string;
+              unclear?: boolean;
+              note?: string;
+            }>;
+          }>(raw);
+
+          if (parsed?.pages) {
+            for (const p of parsed.pages) {
+              if (typeof p.pageNumber === 'number') {
+                results.set(p.pageNumber, {
+                  text: (p.text || '').trim(),
+                  uncertain: Boolean(p.unclear),
+                  note: p.note?.trim() || undefined,
+                });
+              }
+            }
+            batchSucceeded = true;
+            break;
+          }
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          lastErrorMsg = msg;
+          if (/503|high demand|overloaded|unavailable|fetch failed|ETIMEDOUT/i.test(msg) && attempt === 0) {
+            await new Promise((r) => setTimeout(r, 800));
+            continue;
+          }
+          if (/503|429|rate limit|quota|high demand|overloaded/i.test(msg)) {
+            break; // try fallback model
+          }
+          break;
+        }
+      }
+      if (batchSucceeded) break;
+    }
+  }
+
+  return {
+    pages: results,
+    errorMessage: results.size === 0 ? lastErrorMsg : undefined,
+  };
 }
 
 async function extractPdf(buffer: Buffer): Promise<ExtractionResult> {
@@ -130,6 +240,7 @@ async function extractPdf(buffer: Buffer): Promise<ExtractionResult> {
     const loadingTask = pdfjsLib.getDocument({
       data: new Uint8Array(buffer),
       useSystemFonts: true,
+      disableFontFace: true,
       verbosity: 0,
     });
     doc = await loadingTask.promise;
@@ -146,13 +257,13 @@ async function extractPdf(buffer: Buffer): Promise<ExtractionResult> {
     }
     return {
       status: 'error',
-      statusMessage: 'This PDF could not be read. It may be damaged or incomplete.',
+      statusMessage: `This PDF could not be read (${message.slice(0, 120)}). It may be damaged or incomplete.`,
       pages: [],
     };
   }
 
   const pages: SourcePage[] = [];
-  const scannedPageNumbers: number[] = [];
+  const pagesNeedingOcr: number[] = [];
 
   for (let pageNum = 1; pageNum <= doc.numPages; pageNum++) {
     const page = await doc.getPage(pageNum);
@@ -197,62 +308,83 @@ async function extractPdf(buffer: Buffer): Promise<ExtractionResult> {
       lastY = vy;
     }
 
-    const trimmed = pageText.trim();
-    if (trimmed.length === 0) {
-      scannedPageNumbers.push(pageNum);
+    const normalized = normalizePageText(pageText);
+    const usable = isUsableExtractedText(normalized);
+    if (!usable) {
+      pagesNeedingOcr.push(pageNum);
     }
 
     pages.push({
       pageNumber: pageNum,
       pageLabel: `Page ${pageNum}`,
-      text: trimmed,
-      spans: spans.length > 0 ? spans : undefined,
-      hasExactPositions: spans.length > 0,
-      isScannedOrEmpty: trimmed.length === 0,
+      text: usable ? normalized : '',
+      spans: usable && spans.length > 0 ? spans : undefined,
+      hasExactPositions: usable && spans.length > 0,
+      isScannedOrEmpty: !usable,
     });
   }
 
-  // Attempt OCR on scanned/empty pages if Gemini is configured
-  if (scannedPageNumbers.length > 0 && config.geminiApiKey) {
-    const ocrResults = await ocrScannedPdfWithGemini(buffer, scannedPageNumbers);
+  let ocrErrorMessage: string | undefined;
+  if (pagesNeedingOcr.length > 0 && config.geminiApiKey) {
+    const ocrResult = await ocrScannedPdfWithGemini(buffer, pagesNeedingOcr);
+    ocrErrorMessage = ocrResult.errorMessage;
     for (const p of pages) {
-      const ocr = ocrResults.get(p.pageNumber);
+      const ocr = ocrResult.pages.get(p.pageNumber);
       if (ocr && ocr.text) {
         p.text = ocr.text;
         p.hasExactPositions = false;
         p.isScannedOrEmpty = false;
         p.legibilityNote =
-          ocr.note || 'Text read via OCR from scanned page; exact inline highlights are unavailable.';
+          ocr.note ||
+          (ocr.uncertain
+            ? 'Some words on this scanned/handwritten page were marked uncertain by OCR.'
+            : 'Text read via OCR from scanned page; exact inline highlights are unavailable.');
       }
     }
   }
 
   const unreadablePages = pages.filter((p) => !p.text).map((p) => p.pageNumber);
   if (unreadablePages.length === pages.length) {
+    let msg: string;
+    if (!config.geminiApiKey) {
+      msg =
+        'Text extraction found no selectable text in this PDF, and OCR needs GEMINI_API_KEY configured on the server.';
+    } else if (ocrErrorMessage) {
+      msg = `Text extraction found no selectable text, and OCR failed (${ocrErrorMessage.slice(0, 140)}). You can retry later.`;
+    } else {
+      msg =
+        'No readable text was found on any page of this PDF (pages may be blank or illegible scans).';
+    }
     return {
       status: 'error',
-      statusMessage: config.geminiApiKey
-        ? 'No readable text was found in this PDF (it may be blank or unreadable scanned pages).'
-        : 'This PDF appears to contain scanned images with no selectable text. Add a GEMINI_API_KEY in .env to enable OCR.',
-      pages: [],
-    };
-  }
-
-  if (unreadablePages.length > 0) {
-    return {
-      status: 'partial',
-      statusMessage: `Read ${pages.length - unreadablePages.length} of ${pages.length} pages.`,
-      warning: `Page(s) ${unreadablePages.join(', ')} had no selectable text and could not be read.`,
+      statusMessage: msg,
       pages,
     };
   }
 
-  const ocrCount = pages.filter((p) => !p.hasExactPositions && p.text).length;
-  if (ocrCount > 0) {
+  if (unreadablePages.length > 0) {
+    const readableCount = pages.length - unreadablePages.length;
+    return {
+      status: 'partial',
+      statusMessage: `Needs attention · Read ${readableCount} of ${pages.length} pages`,
+      warning: `Page(s) ${unreadablePages.join(', ')} had no readable text${
+        ocrErrorMessage ? ` (OCR error: ${ocrErrorMessage.slice(0, 100)})` : ''
+      }.`,
+      pages,
+    };
+  }
+
+  const ocrPages = pages.filter((p) => !p.hasExactPositions && p.text).map((p) => p.pageNumber);
+  if (ocrPages.length > 0) {
+    const textPagesCount = pages.length - ocrPages.length;
+    const summary =
+      textPagesCount > 0
+        ? `Ready · ${textPagesCount} text page(s), ${ocrPages.length} OCR page(s)`
+        : `Ready · ${pages.length} page${pages.length === 1 ? '' : 's'} (via OCR)`;
     return {
       status: 'ready',
-      statusMessage: `Read all ${pages.length} page${pages.length === 1 ? '' : 's'} (${ocrCount} via OCR).`,
-      warning: 'Some scanned pages were read with OCR; previews will show the page and quote the passage.',
+      statusMessage: summary,
+      warning: `Page(s) ${ocrPages.join(', ')} were read via OCR; previews show the full page and quoted passage.`,
       pages,
     };
   }
@@ -329,7 +461,7 @@ async function extractImage(buffer: Buffer, mimeType: string): Promise<Extractio
 
   const prompt = `Read all visible printed text and handwriting in this image.
 Rules:
-- Never guess or invent unreadable words. If something is blurry or unclear, mark legibility as "uncertain" and explain in legibilityNote.
+- Never guess or invent unreadable words. If something is blurry or unclear, mark legibility as "uncertain", mark unclear words as [unclear], and explain in legibilityNote.
 - If there is no readable text at all, set legibility to "unreadable" and text to "".
 - For each readable text block, include its bounding box [ymin, xmin, ymax, xmax] scaled 0 to 1000.
 Return strict JSON only:
@@ -346,28 +478,41 @@ Return strict JSON only:
   try {
     if (config.geminiApiKey) {
       const ai = new GoogleGenAI({ apiKey: config.geminiApiKey });
-      const response = await ai.models.generateContent({
-        model: config.geminiModel,
-        contents: [
-          {
-            role: 'user',
-            parts: [
+      const models =
+        config.geminiModel === 'gemini-4-hydrogen'
+          ? [config.geminiModel, 'gemini-3.5-flash-lite']
+          : [config.geminiModel];
+
+      for (const model of models) {
+        try {
+          const response = await ai.models.generateContent({
+            model,
+            contents: [
               {
-                inlineData: {
-                  mimeType,
-                  data: buffer.toString('base64'),
-                },
+                role: 'user',
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType,
+                      data: buffer.toString('base64'),
+                    },
+                  },
+                  { text: prompt },
+                ],
               },
-              { text: prompt },
             ],
-          },
-        ],
-        config: {
-          responseMimeType: 'application/json',
-        },
-      });
-      if (response.text) {
-        parsed = JSON.parse(response.text.trim()) as ImageOcrPayload;
+            config: {
+              responseMimeType: 'application/json',
+            },
+          });
+          if (response.text) {
+            parsed = parseJsonSafe<ImageOcrPayload>(response.text);
+            if (parsed) break;
+          }
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!/503|429|rate limit|high demand|overloaded/i.test(msg)) throw err;
+        }
       }
     } else if (config.openaiApiKey) {
       const dataUrl = `data:${mimeType};base64,${buffer.toString('base64')}`;
@@ -396,13 +541,14 @@ Return strict JSON only:
           choices?: Array<{ message?: { content?: string } }>;
         };
         const content = json.choices?.[0]?.message?.content;
-        if (content) parsed = JSON.parse(content) as ImageOcrPayload;
+        if (content) parsed = parseJsonSafe<ImageOcrPayload>(content);
       }
     }
-  } catch {
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Unknown OCR error';
     return {
       status: 'error',
-      statusMessage: 'Could not read this image right now. Please try again.',
+      statusMessage: `Could not read this image right now (${msg.slice(0, 120)}). Please retry.`,
       pages: [],
     };
   }
@@ -443,12 +589,12 @@ Return strict JSON only:
   const uncertain = parsed.legibility === 'uncertain' || Boolean(parsed.hasHandwriting);
   const warning = uncertain
     ? parsed.legibilityNote ||
-      'This image includes handwriting or unclear areas. Please check the original image to be sure.'
+      'This image includes handwriting or unclear areas. Please inspect the original image to be sure.'
     : undefined;
 
   return {
     status: parsed.legibility === 'uncertain' ? 'partial' : 'ready',
-    statusMessage: uncertain ? 'Ready (check image quality)' : 'Ready · Image text read',
+    statusMessage: uncertain ? 'Needs attention · Check handwriting' : 'Ready · Image text read',
     warning,
     pages: [
       {

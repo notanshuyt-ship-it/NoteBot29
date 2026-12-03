@@ -25,7 +25,12 @@ export interface AppConfig {
 }
 
 const isVercel = process.env.VERCEL === '1';
-const defaultMaxMb = isVercel ? 4 : 20;
+const hasSupabase = Boolean(
+  process.env.SUPABASE_URL?.trim() &&
+    process.env.SUPABASE_ANON_KEY?.trim() &&
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim(),
+);
+const defaultMaxMb = isVercel && !hasSupabase ? 4 : 20;
 const maxMb = Number(process.env.MAX_FILE_SIZE_MB || String(defaultMaxMb));
 const safeMaxMb = Number.isFinite(maxMb) && maxMb > 0 ? maxMb : defaultMaxMb;
 
