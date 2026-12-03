@@ -352,3 +352,259 @@ Return ONLY JSON: {"keyIdea":"...","memoryTip":"..."}`;
     isDemo: false,
   };
 }
+
+export type CheckImproveAction = 'simplify' | 'improve' | 'fact_check';
+
+export type FactCheckVerdict =
+  | 'supported'
+  | 'possibly_incorrect'
+  | 'outdated'
+  | 'unable_to_verify';
+
+export interface WebSourceLink {
+  title: string;
+  url: string;
+}
+
+export interface CheckImproveResult {
+  action: CheckImproveAction;
+  originalPassage: string;
+  sourceName: string;
+  pageLabel: string;
+  suggestedText?: string;
+  verdict?: FactCheckVerdict;
+  explanation?: string;
+  correctedVersion?: string;
+  webSources?: WebSourceLink[];
+  checkedAt: string;
+  isDemo?: boolean;
+}
+
+export async function checkAndImprovePassage(params: {
+  action: CheckImproveAction;
+  passage: string;
+  sourceName: string;
+  pageLabel: string;
+}): Promise<CheckImproveResult> {
+  const checkedAt = new Date().toISOString();
+  const cleanPassage = params.passage.trim();
+
+  if (!isModelConfigured()) {
+    if (params.action === 'fact_check') {
+      return {
+        action: 'fact_check',
+        originalPassage: cleanPassage,
+        sourceName: params.sourceName,
+        pageLabel: params.pageLabel,
+        verdict: 'unable_to_verify',
+        explanation:
+          'Demo Mode: A live AI key and web search grounding are not configured on the server, so this claim cannot be verified right now.',
+        webSources: [],
+        checkedAt,
+        isDemo: true,
+      };
+    }
+    return {
+      action: params.action,
+      originalPassage: cleanPassage,
+      sourceName: params.sourceName,
+      pageLabel: params.pageLabel,
+      suggestedText: `[Demo Rewrite] ${cleanPassage}`,
+      checkedAt,
+      isDemo: true,
+    };
+  }
+
+  if (params.action === 'simplify' || params.action === 'improve') {
+    const instruction =
+      params.action === 'simplify'
+        ? `Rewrite the following passage in simpler, easier-to-understand English.
+Rules:
+- Keep the exact same meaning.
+- Do NOT add any new facts, examples, or outside information.
+- Return ONLY JSON: {"suggestedText":"..."}`
+        : `Improve the clarity and organization of the following study notes (use short bullets or cleaner phrasing if helpful).
+Rules:
+- Preserve the original meaning completely.
+- Do NOT add any new facts or outside information.
+- Return ONLY JSON: {"suggestedText":"..."}`;
+
+    const prompt = `Source: ${params.sourceName} (${params.pageLabel})\nPassage:\n"""\n${cleanPassage}\n"""`;
+    let raw = '';
+    if (config.modelProvider === 'gemini') {
+      const client = new GoogleGenAI({ apiKey: config.geminiApiKey });
+      const models =
+        config.geminiModel === 'gemini-4-hydrogen'
+          ? [config.geminiModel, 'gemini-3.5-flash-lite']
+          : [config.geminiModel];
+      let lastErr: unknown;
+      for (const model of models) {
+        try {
+          const interaction = await client.interactions.create({
+            model,
+            system_instruction: instruction,
+            input: prompt,
+            response_format: {
+              type: 'object',
+              properties: {
+                suggestedText: { type: 'string' },
+              },
+              required: ['suggestedText'],
+            },
+            store: false,
+          });
+          raw = interaction.output_text || '';
+          break;
+        } catch (err: unknown) {
+          lastErr = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!/503|429|rate limit|high demand|overloaded|unavailable/i.test(msg)) {
+            throw err;
+          }
+        }
+      }
+      if (!raw && lastErr) throw lastErr;
+    } else {
+      raw = await callModel(`${instruction}\n\n${prompt}`);
+    }
+
+    const parsed = parseJsonResponse(raw) as { suggestedText?: string };
+    return {
+      action: params.action,
+      originalPassage: cleanPassage,
+      sourceName: params.sourceName,
+      pageLabel: params.pageLabel,
+      suggestedText: (parsed.suggestedText || '').trim() || cleanPassage,
+      checkedAt,
+    };
+  }
+
+  // Fact-check using server-side search grounding (Gemini googleSearch tool)
+  if (config.modelProvider !== 'gemini') {
+    return {
+      action: 'fact_check',
+      originalPassage: cleanPassage,
+      sourceName: params.sourceName,
+      pageLabel: params.pageLabel,
+      verdict: 'unable_to_verify',
+      explanation:
+        'Live web fact-checking requires MODEL_PROVIDER=gemini with Google Search grounding enabled.',
+      webSources: [],
+      checkedAt,
+    };
+  }
+
+  const ai = new GoogleGenAI({ apiKey: config.geminiApiKey });
+  const models =
+    config.geminiModel === 'gemini-4-hydrogen'
+      ? [config.geminiModel, 'gemini-3.5-flash-lite']
+      : [config.geminiModel];
+
+  const factPrompt = `Fact-check the following claim from a user's study notes using Google Search grounding.
+Rules:
+- Prefer primary educational, scientific, or government sources when relevant.
+- Never decide a claim is wrong based only on memory. If trustworthy search evidence is unavailable or sources disagree, set verdict to "unable_to_verify".
+- Use "supported" if reliable sources confirm it.
+- Use "possibly_incorrect" if reliable sources contradict it.
+- Use "outdated" if it used to be true or reflects old data/status that has changed.
+- Only include "correctedVersion" when evidence clearly supports a correction; otherwise leave it empty.
+- Return ONLY JSON:
+{
+  "verdict": "supported" | "possibly_incorrect" | "outdated" | "unable_to_verify",
+  "explanation": "1-3 short sentences explaining what reliable sources show",
+  "correctedVersion": "short corrected statement or empty string"
+}
+
+Claim from ${params.sourceName} (${params.pageLabel}):
+"""
+${cleanPassage}
+"""`;
+
+  let lastErr: unknown;
+  for (const model of models) {
+    try {
+      const response = await ai.models.generateContent({
+        model,
+        contents: factPrompt,
+        config: {
+          tools: [{ googleSearch: {} }],
+        },
+      });
+
+      const rawText = response.text?.trim() || '{}';
+      const parsed = parseJsonResponse(rawText) as {
+        verdict?: FactCheckVerdict;
+        explanation?: string;
+        correctedVersion?: string;
+      };
+
+      const chunks =
+        response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+      const seenUrls = new Set<string>();
+      const webSources: WebSourceLink[] = [];
+      for (const ch of chunks) {
+        const uri = ch.web?.uri?.trim();
+        const title = ch.web?.title?.trim() || uri;
+        if (uri && !seenUrls.has(uri)) {
+          seenUrls.add(uri);
+          webSources.push({ title: title || uri, url: uri });
+        }
+      }
+
+      let verdict: FactCheckVerdict = parsed.verdict || 'unable_to_verify';
+      let explanation = (parsed.explanation || '').trim();
+      let correctedVersion = (parsed.correctedVersion || '').trim() || undefined;
+
+      // Never present a fact check verdict as verified if search returned zero sources
+      if (webSources.length === 0 && verdict !== 'unable_to_verify') {
+        verdict = 'unable_to_verify';
+        correctedVersion = undefined;
+        explanation =
+          explanation ||
+          'No verifiable external sources were returned by search, so this claim could not be verified.';
+      }
+
+      if (verdict === 'supported' || verdict === 'unable_to_verify') {
+        correctedVersion = undefined;
+      }
+
+      return {
+        action: 'fact_check',
+        originalPassage: cleanPassage,
+        sourceName: params.sourceName,
+        pageLabel: params.pageLabel,
+        verdict,
+        explanation:
+          explanation || 'Unable to verify this claim against reliable sources.',
+        correctedVersion,
+        webSources,
+        checkedAt,
+      };
+    } catch (err: unknown) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/503|429|rate limit|high demand|overloaded/i.test(msg)) {
+        throw err;
+      }
+    }
+  }
+
+  const msg = lastErr instanceof Error ? lastErr.message : String(lastErr || '');
+  if (/429|quota|resource_exhausted|rate limit/i.test(msg)) {
+    return {
+      action: 'fact_check',
+      originalPassage: cleanPassage,
+      sourceName: params.sourceName,
+      pageLabel: params.pageLabel,
+      verdict: 'unable_to_verify',
+      explanation:
+        'Live web search grounding could not run right now because your Gemini API search quota or rate limit was reached. Please retry later or check your Gemini plan.',
+      webSources: [],
+      checkedAt,
+    };
+  }
+
+  throw lastErr instanceof Error
+    ? lastErr
+    : new Error('Fact-check service is temporarily unavailable.');
+}

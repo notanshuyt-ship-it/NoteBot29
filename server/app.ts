@@ -9,7 +9,12 @@ import {
 } from './config.js';
 import { createDemoSources, generateDemoAnswer } from './demoData.js';
 import { extractNoteContent, extractSourceContent } from './extractors.js';
-import { generateGroundedAnswer, generateStudyNote } from './llm.js';
+import {
+  checkAndImprovePassage,
+  generateGroundedAnswer,
+  generateStudyNote,
+  type CheckImproveAction,
+} from './llm.js';
 import {
   appendChatExchange,
   checkAndIncrementUsage,
@@ -750,6 +755,63 @@ app.post(
     }
   },
 );
+
+// Optional user-triggered Check and Improve (never runs automatically in normal Q&A)
+app.post('/api/check-improve', withAuth, async (req: AuthedRequest, res) => {
+  const auth = req.auth!;
+  if (!checkBurstThrottle(auth.sessionKey)) {
+    res.status(429).json({
+      error: 'You are sending requests very quickly. Please wait a moment and try again.',
+    });
+    return;
+  }
+
+  const action = String(req.body?.action || '') as CheckImproveAction;
+  if (!['simplify', 'improve', 'fact_check'].includes(action)) {
+    res.status(400).json({ error: 'Choose simplify, improve, or fact_check.' });
+    return;
+  }
+
+  let passage = String(req.body?.passage || '').trim();
+  let sourceName = String(req.body?.sourceName || '').trim() || 'Selected notes';
+  let pageLabel = String(req.body?.pageLabel || '').trim() || 'Passage';
+
+  const sourceId = req.body?.sourceId ? String(req.body.sourceId) : '';
+  const pageNumber = req.body?.pageNumber ? Number(req.body.pageNumber) : 0;
+
+  if (sourceId && pageNumber > 0) {
+    const ws = await getWorkspace(auth);
+    const src = ws.sources.find((s) => s.id === sourceId);
+    const page = src?.pages.find((p) => p.pageNumber === pageNumber);
+    if (src && page) {
+      sourceName = src.name;
+      pageLabel = page.pageLabel;
+      if (!passage) {
+        passage = page.text.slice(0, 2200);
+      }
+    }
+  }
+
+  if (!passage) {
+    res.status(400).json({ error: 'Please select or enter a passage to check or improve.' });
+    return;
+  }
+
+  try {
+    const usage = await checkAndIncrementUsage(auth, 'question');
+    const result = await checkAndImprovePassage({
+      action,
+      passage: passage.slice(0, 2400),
+      sourceName,
+      pageLabel,
+    });
+    res.json({ result, usage });
+  } catch (err: unknown) {
+    const message =
+      err instanceof Error ? err.message : 'Could not complete Check and Improve.';
+    res.status(/limit|quota|429/i.test(message) ? 429 : 502).json({ error: message });
+  }
+});
 
 // Delete all user files, extracted text, and chats
 app.delete('/api/data', withAuth, async (req: AuthedRequest, res) => {

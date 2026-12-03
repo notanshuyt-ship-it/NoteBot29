@@ -2,6 +2,8 @@ import type {
   AuthUser,
   ChatMessage,
   ChatSession,
+  CheckImproveAction,
+  CheckImproveResult,
   Collection,
   HealthInfo,
   PageDetailResponse,
@@ -432,4 +434,19 @@ export async function deleteAllData(): Promise<WorkspaceResponse> {
     saveSessionKey(data.sessionKey);
   }
   return data;
+}
+
+export async function runCheckAndImprove(params: {
+  action: CheckImproveAction;
+  passage: string;
+  sourceId?: string;
+  pageNumber?: number;
+  sourceName?: string;
+  pageLabel?: string;
+}): Promise<{ result: CheckImproveResult; usage?: UsageInfo }> {
+  return apiFetch('/api/check-improve', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
 }

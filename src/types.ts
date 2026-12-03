@@ -126,3 +126,30 @@ export interface PageDetailResponse {
   hasExactPositions: boolean;
   legibilityNote?: string;
 }
+
+export type CheckImproveAction = 'simplify' | 'improve' | 'fact_check';
+
+export type FactCheckVerdict =
+  | 'supported'
+  | 'possibly_incorrect'
+  | 'outdated'
+  | 'unable_to_verify';
+
+export interface WebSourceLink {
+  title: string;
+  url: string;
+}
+
+export interface CheckImproveResult {
+  action: CheckImproveAction;
+  originalPassage: string;
+  sourceName: string;
+  pageLabel: string;
+  suggestedText?: string;
+  verdict?: FactCheckVerdict;
+  explanation?: string;
+  correctedVersion?: string;
+  webSources?: WebSourceLink[];
+  checkedAt: string;
+  isDemo?: boolean;
+}

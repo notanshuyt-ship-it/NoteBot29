@@ -23,6 +23,7 @@ import {
   Printer,
   RotateCcw,
   Search,
+  SearchCheck,
   Send,
   Settings,
   ShieldCheck,
@@ -55,6 +56,10 @@ import {
   updateSource,
   uploadFileWithProgress,
 } from './api';
+import {
+  CheckImproveModal,
+  type CheckImproveInitialTarget,
+} from './components/CheckImproveModal';
 import { NotbotLogo } from './components/NotbotLogo';
 import {
   SourcePreviewModal,
@@ -66,7 +71,6 @@ import type {
   AuthUser,
   ChatMessage,
   ChatSession,
-  Citation,
   Collection,
   HealthInfo,
   SourceSummary,
@@ -276,6 +280,11 @@ export default function App() {
   // Preview modal
   const [expandedPreview, setExpandedPreview] = useState<PageGroup | null>(null);
   const [activePreviewKeys, setActivePreviewKeys] = useState<Record<string, string>>({});
+
+  // Check & Improve modal
+  const [checkImproveOpen, setCheckImproveOpen] = useState(false);
+  const [checkImproveTarget, setCheckImproveTarget] =
+    useState<CheckImproveInitialTarget | null>(null);
 
   // Voice dictation state
   const speechSupported = useMemo(() => Boolean(getSpeechRecognitionCtor()), []);
@@ -769,27 +778,6 @@ export default function App() {
     recognitionRef.current = recognition;
     recognition.start();
     setListening(true);
-  }
-
-  function openCitationInModal(messageCitations: Citation[], clicked: Citation) {
-    const key = `${clicked.sourceId}:${clicked.pageNumber}`;
-    const samePage = messageCitations
-      .map((c, idx) => ({ citation: c, index: idx + 1 }))
-      .filter(
-        (item) =>
-          item.citation.sourceId === clicked.sourceId &&
-          item.citation.pageNumber === clicked.pageNumber,
-      );
-
-    setExpandedPreview({
-      key,
-      sourceId: clicked.sourceId,
-      sourceName: clicked.sourceName,
-      sourceKind: clicked.sourceKind,
-      pageNumber: clicked.pageNumber,
-      pageLabel: clicked.pageLabel,
-      citations: samePage,
-    });
   }
 
   async function handleAuthSubmit(e: React.FormEvent) {
@@ -1653,7 +1641,6 @@ export default function App() {
                                         ...prev,
                                         [msg.id]: key,
                                       }));
-                                      openCitationInModal(msg.citations!, cit);
                                     }}
                                   >
                                     <span className="nb-cit-num">[{cIdx + 1}]</span>
@@ -1703,6 +1690,24 @@ export default function App() {
                                     </button>
                                   </>
                                 )}
+                                <button
+                                  type="button"
+                                  className="nb-btn nb-btn-soft"
+                                  onClick={() => {
+                                    const firstCit = msg.citations![0];
+                                    setCheckImproveTarget({
+                                      sourceId: firstCit.sourceId,
+                                      sourceName: firstCit.sourceName,
+                                      pageNumber: firstCit.pageNumber,
+                                      pageLabel: firstCit.pageLabel,
+                                      passage: firstCit.quote,
+                                    });
+                                    setCheckImproveOpen(true);
+                                  }}
+                                >
+                                  <SearchCheck size={14} />
+                                  <span>Check &amp; improve</span>
+                                </button>
                               </div>
 
                               {studyOpenMap[msg.id] && msg.studyNote && (
@@ -1725,6 +1730,8 @@ export default function App() {
                         {hasCitations && (
                           <div className="nb-preview-col">
                             <SourcePreviewPanel
+                              messageId={msg.id}
+                              shortAnswer={msg.content}
                               citations={msg.citations!}
                               activeKey={activePreviewKeys[msg.id]}
                               onSelectKey={(key) =>
@@ -1846,6 +1853,19 @@ export default function App() {
                   >
                     <StickyNote size={17} />
                     <span>Add or paste notes</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="nb-glass-bubble"
+                    onClick={() => {
+                      setPlusMenuOpen(false);
+                      setCheckImproveTarget(null);
+                      setCheckImproveOpen(true);
+                    }}
+                  >
+                    <SearchCheck size={17} />
+                    <span>Check and improve</span>
                   </button>
                 </div>
               )}
@@ -2125,6 +2145,23 @@ export default function App() {
 
       {/* Expanded Source-Page Preview Modal */}
       <SourcePreviewModal group={expandedPreview} onClose={() => setExpandedPreview(null)} />
+
+      {/* Optional Check and Improve Modal */}
+      <CheckImproveModal
+        open={checkImproveOpen}
+        sources={sources}
+        initialTarget={checkImproveTarget}
+        onClose={() => setCheckImproveOpen(false)}
+        onUsageUpdate={(u) => setUsage(u)}
+        onSaveAsStudyNote={async (title, content) => {
+          if (!activeChat) return;
+          const res = await addNoteSource(title, content, activeChat.id);
+          setSources((prev) => [res.source, ...prev]);
+          if (res.chat) {
+            setChats((prev) => prev.map((c) => (c.id === res.chat!.id ? res.chat! : c)));
+          }
+        }}
+      />
     </div>
   );
 }
