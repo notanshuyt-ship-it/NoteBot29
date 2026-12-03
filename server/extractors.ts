@@ -1,7 +1,148 @@
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 import mammoth from 'mammoth';
 import { GoogleGenAI } from '@google/genai';
 import { config, isVisionConfigured } from './config.js';
 import type { SourceDocument, SourceKind, SourcePage, TextSpan } from './types.js';
+
+const require = createRequire(import.meta.url);
+
+/**
+ * Polyfills browser DOM globals (DOMMatrix, Path2D, ImageData) that pdfjs-dist v5
+ * may reference in Node/Vercel Serverless runtimes where @napi-rs/canvas is absent.
+ */
+function ensurePdfDomGlobals(): void {
+  const g = globalThis as Record<string, unknown>;
+
+  if (typeof g.DOMMatrix === 'undefined') {
+    class DOMMatrixPolyfill {
+      a = 1;
+      b = 0;
+      c = 0;
+      d = 1;
+      e = 0;
+      f = 0;
+      is2D = true;
+
+      constructor(init?: number[] | string) {
+        if (Array.isArray(init) && init.length >= 6) {
+          [this.a, this.b, this.c, this.d, this.e, this.f] = init;
+        }
+      }
+
+      get m11() { return this.a; }
+      get m12() { return this.b; }
+      get m21() { return this.c; }
+      get m22() { return this.d; }
+      get m41() { return this.e; }
+      get m42() { return this.f; }
+
+      multiply(other: DOMMatrixPolyfill): DOMMatrixPolyfill {
+        return new DOMMatrixPolyfill([
+          this.a * other.a + this.c * other.b,
+          this.b * other.a + this.d * other.b,
+          this.a * other.c + this.c * other.d,
+          this.b * other.c + this.d * other.d,
+          this.a * other.e + this.c * other.f + this.e,
+          this.b * other.e + this.d * other.f + this.f,
+        ]);
+      }
+
+      multiplySelf(other: DOMMatrixPolyfill): this {
+        const res = this.multiply(other);
+        this.a = res.a; this.b = res.b; this.c = res.c;
+        this.d = res.d; this.e = res.e; this.f = res.f;
+        return this;
+      }
+
+      preMultiplySelf(other: DOMMatrixPolyfill): this {
+        const res = other.multiply(this);
+        this.a = res.a; this.b = res.b; this.c = res.c;
+        this.d = res.d; this.e = res.e; this.f = res.f;
+        return this;
+      }
+
+      translate(tx = 0, ty = 0): DOMMatrixPolyfill {
+        return this.multiply(new DOMMatrixPolyfill([1, 0, 0, 1, tx, ty]));
+      }
+
+      scale(sx = 1, sy = sx): DOMMatrixPolyfill {
+        return this.multiply(new DOMMatrixPolyfill([sx, 0, 0, sy, 0, 0]));
+      }
+
+      invertSelf(): this {
+        const det = this.a * this.d - this.b * this.c;
+        if (!det) return this;
+        const a = this.d / det;
+        const b = -this.b / det;
+        const c = -this.c / det;
+        const d = this.a / det;
+        const e = (this.c * this.f - this.d * this.e) / det;
+        const f = (this.b * this.e - this.a * this.f) / det;
+        this.a = a; this.b = b; this.c = c;
+        this.d = d; this.e = e; this.f = f;
+        return this;
+      }
+
+      inverse(): DOMMatrixPolyfill {
+        return new DOMMatrixPolyfill([this.a, this.b, this.c, this.d, this.e, this.f]).invertSelf();
+      }
+
+      transformPoint(pt: { x?: number; y?: number } = {}) {
+        const x = pt.x ?? 0;
+        const y = pt.y ?? 0;
+        return {
+          x: this.a * x + this.c * y + this.e,
+          y: this.b * x + this.d * y + this.f,
+          z: 0,
+          w: 1,
+        };
+      }
+
+      static fromMatrix(m?: Partial<DOMMatrixPolyfill>) {
+        return new DOMMatrixPolyfill([
+          m?.a ?? 1, m?.b ?? 0, m?.c ?? 0,
+          m?.d ?? 1, m?.e ?? 0, m?.f ?? 0,
+        ]);
+      }
+
+      static fromFloat32Array(arr: Float32Array) {
+        return new DOMMatrixPolyfill(Array.from(arr));
+      }
+
+      static fromFloat64Array(arr: Float64Array) {
+        return new DOMMatrixPolyfill(Array.from(arr));
+      }
+    }
+    g.DOMMatrix = DOMMatrixPolyfill;
+  }
+
+  if (typeof g.Path2D === 'undefined') {
+    g.Path2D = class Path2DPolyfill {
+      moveTo() {}
+      lineTo() {}
+      bezierCurveTo() {}
+      quadraticCurveTo() {}
+      closePath() {}
+      rect() {}
+      arc() {}
+      addPath() {}
+    };
+  }
+
+  if (typeof g.ImageData === 'undefined') {
+    g.ImageData = class ImageDataPolyfill {
+      data: Uint8ClampedArray;
+      width: number;
+      height: number;
+      constructor(width: number, height: number) {
+        this.width = width;
+        this.height = height;
+        this.data = new Uint8ClampedArray(width * height * 4);
+      }
+    };
+  }
+}
 
 export interface ExtractionResult {
   status: SourceDocument['status'];
@@ -234,7 +375,15 @@ Return strict JSON only:
 }
 
 async function extractPdf(buffer: Buffer): Promise<ExtractionResult> {
+  ensurePdfDomGlobals();
   const pdfjsLib = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  try {
+    const workerPath = require.resolve('pdfjs-dist/legacy/build/pdf.worker.mjs');
+    pdfjsLib.GlobalWorkerOptions.workerSrc = pathToFileURL(workerPath).href;
+  } catch {
+    // Fallback to pdfjs default worker resolution
+  }
+
   let doc: Awaited<ReturnType<typeof pdfjsLib.getDocument>['promise']>;
   try {
     const loadingTask = pdfjsLib.getDocument({
@@ -266,46 +415,51 @@ async function extractPdf(buffer: Buffer): Promise<ExtractionResult> {
   const pagesNeedingOcr: number[] = [];
 
   for (let pageNum = 1; pageNum <= doc.numPages; pageNum++) {
-    const page = await doc.getPage(pageNum);
-    const viewport = page.getViewport({ scale: 1.0 });
-    const textContent = await page.getTextContent();
-
     let pageText = '';
     const spans: TextSpan[] = [];
     let lastY: number | null = null;
 
-    for (const rawItem of textContent.items) {
-      if (!('str' in rawItem)) continue;
-      const item = rawItem;
-      const str = item.str;
-      if (!str) continue;
+    try {
+      const page = await doc.getPage(pageNum);
+      const viewport = page.getViewport({ scale: 1.0 });
+      const textContent = await page.getTextContent();
 
-      const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
-      const vx = tx[4];
-      const vy = tx[5];
-      const fontHeight = Math.max(Math.hypot(tx[0], tx[1]), item.height || 10);
+      for (const rawItem of textContent.items) {
+        if (!('str' in rawItem)) continue;
+        const item = rawItem;
+        const str = item.str;
+        if (!str) continue;
 
-      if (lastY !== null && Math.abs(vy - lastY) > fontHeight * 0.6) {
-        pageText += '\n';
-      } else if (pageText.length > 0 && !pageText.endsWith(' ') && !pageText.endsWith('\n')) {
-        pageText += ' ';
+        const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
+        const vx = tx[4];
+        const vy = tx[5];
+        const fontHeight = Math.max(Math.hypot(tx[0], tx[1]), item.height || 10);
+
+        if (lastY !== null && Math.abs(vy - lastY) > fontHeight * 0.6) {
+          pageText += '\n';
+        } else if (pageText.length > 0 && !pageText.endsWith(' ') && !pageText.endsWith('\n')) {
+          pageText += ' ';
+        }
+
+        const startOffset = pageText.length;
+        pageText += str;
+        const endOffset = pageText.length;
+
+        const itemWidth = Math.max(item.width || 0, 1);
+        const top = vy - fontHeight * 0.85;
+        const rect = {
+          x: clamp01(vx / viewport.width),
+          y: clamp01(top / viewport.height),
+          width: clamp01(itemWidth / viewport.width),
+          height: clamp01((fontHeight * 1.2) / viewport.height),
+        };
+
+        spans.push({ text: str, rect, startOffset, endOffset });
+        lastY = vy;
       }
-
-      const startOffset = pageText.length;
-      pageText += str;
-      const endOffset = pageText.length;
-
-      const itemWidth = Math.max(item.width || 0, 1);
-      const top = vy - fontHeight * 0.85;
-      const rect = {
-        x: clamp01(vx / viewport.width),
-        y: clamp01(top / viewport.height),
-        width: clamp01(itemWidth / viewport.width),
-        height: clamp01((fontHeight * 1.2) / viewport.height),
-      };
-
-      spans.push({ text: str, rect, startOffset, endOffset });
-      lastY = vy;
+    } catch {
+      // If text extraction fails on this specific page, mark it for OCR fallback
+      pageText = '';
     }
 
     const normalized = normalizePageText(pageText);
